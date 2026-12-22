@@ -21,7 +21,7 @@ import { Panel, PanelHeader } from "@/components/ui/panel";
 import { useDashboard } from "@/hooks/use-dashboard";
 import { useLiveKlines } from "@/hooks/use-live-klines";
 import { api } from "@/lib/api";
-import type { BacktestResult, BotConfig, Candle, LiveSyncHealth, OpportunityItem, TrendState } from "@/lib/types";
+import type { BacktestResult, BacktestStrategy, BotConfig, Candle, LiveSyncHealth, OpportunityItem, TrendState } from "@/lib/types";
 import { formatCompact, formatNumber, formatPrice, pnlColor } from "@/lib/utils";
 
 // Stable reference: a fresh `[]` each render would re-trigger useLiveKlines' seed effect.
@@ -30,7 +30,7 @@ const SIGNAL_TIMEFRAMES =["1m", "3m", "5m", "15m", "30m", "1h", "4h"];
 const LEVERAGE_OPTIONS = [1, 3, 5, 10, 20];
 // Mirrors the backend's run-active-bots Celery Beat interval
 // (backend/config/settings.py CELERY_BEAT_SCHEDULE) — purely cosmetic.
-const BOT_CYCLE_SECONDS = 30;
+const BOT_CYCLE_SECONDS = 20;
 
 function TrendBadge({ value }: { value: string }) {
   const styles = value === "LONG"
@@ -70,7 +70,14 @@ export function DashboardConsole() {
   }, [searchParams]);
   const [scannerConfigs, setScannerConfigs] = useState<BotConfig[]>([]);
   const [busy, setBusy] = useState(false);
-  const [backtest, setBacktest] = useState<BacktestResult | null>(null);
+  const [backtestResult, setBacktest] = useState<BacktestResult | null>(null);
+  const [backtestStrategy, setBacktestStrategy] = useState<BacktestStrategy>("configured");
+  const [backtestWindow, setBacktestWindow] = useState(312);
+  const [backtestTp, setBacktestTp] = useState("");
+  const [backtestDays, setBacktestDays] = useState(1095);
+  const trendBacktest = backtestStrategy === "breakout_1h" || backtestStrategy === "donchian_4h";
+  const [backtestError, setBacktestError] = useState("");
+  const backtest = backtestResult?.assumptions.symbol === symbol ? backtestResult : null;
   const [liveSync, setLiveSync] = useState<LiveSyncHealth | null>(null);
   const [opportunities, setOpportunities] = useState<OpportunityItem[]>([]);
   const [binanceBalance, setBinanceBalance] = useState<number | null>(null);
@@ -230,8 +237,16 @@ export function DashboardConsole() {
   async function runBacktest() {
     if (!symbol) return;
     setBusy(true);
+    setBacktestError("");
     try {
-      setBacktest(await api.backtest(symbol));
+      setBacktest(await api.backtest(
+        symbol, config?.timeframe_signal === "15m" ? backtestWindow : 320, backtestStrategy,
+        backtestTp ? Number(backtestTp) : undefined,
+        trendBacktest ? backtestDays : undefined,
+      ));
+    } catch (error) {
+      setBacktest(null);
+      setBacktestError(error instanceof Error ? error.message : "Backtest failed");
     } finally {
       setBusy(false);
     }
@@ -727,12 +742,89 @@ export function DashboardConsole() {
                 <PanelHeader
                   title="Backtest"
                   action={(
-                    <Button type="button" size="sm" variant="secondary" disabled={!symbol || busy} onClick={runBacktest}>
-                      Run backtest
-                    </Button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        aria-label="Backtest strategy"
+                        className="rounded-md border border-[var(--line)] bg-[var(--background)] px-2 py-1 text-xs"
+                        value={backtestStrategy}
+                        disabled={busy}
+                        onChange={(event) => {
+                          setBacktestStrategy(event.target.value as BacktestStrategy);
+                          setBacktest(null);
+                          setBacktestError("");
+                        }}
+                      >
+                        <option value="configured">Bot settings</option>
+                        <option value="trend">Trend only</option>
+                        <option value="with_reversals">Include reversals</option>
+                        <option value="ma25_reclaim">MA25 trend pullback</option>
+                        <option value="balanced">Relaxed trend filters</option>
+                        <option value="flexible_pullback">MA7 or MA25 pullback</option>
+                        <option value="flex_1h_limit">MA7 or MA25 pullback · 1h · limit entry</option>
+                        <option value="breakout_1h">Breakout 1h · 4h trend · 30% at 1R</option>
+                        <option value="donchian_4h">Donchian 4h trend · 55/27 · 2 ATR stop</option>
+                        <option value="long_15m" disabled={config?.timeframe_signal !== "15m"}>Standard LONG · 15m</option>
+                        <option value="two_candle_long" disabled={config?.timeframe_signal !== "15m"}>Two-candle rebound LONG · 15m</option>
+                        <option value="two_candle_trend_long" disabled={config?.timeframe_signal !== "15m"}>Two-candle rebound · rising MA25 · 15m</option>
+                        <option value="two_candle_short" disabled={config?.timeframe_signal !== "15m"}>Two-candle breakdown SHORT · 15m</option>
+                        <option value="two_candle_trend_short" disabled={config?.timeframe_signal !== "15m"}>Two-candle breakdown · falling MA25 · 15m</option>
+                      </select>
+                      {trendBacktest && (
+                        <select
+                          aria-label="Backtest history"
+                          className="rounded-md border border-[var(--line)] bg-[var(--background)] px-2 py-1 text-xs"
+                          value={backtestDays}
+                          disabled={busy}
+                          onChange={(event) => {
+                            setBacktestDays(Number(event.target.value));
+                            setBacktest(null);
+                            setBacktestError("");
+                          }}
+                        >
+                          <option value={365}>1 year</option>
+                          <option value={730}>2 years</option>
+                          <option value={1095}>3 years</option>
+                        </select>
+                      )}
+                      {config?.timeframe_signal === "15m" && !trendBacktest && (
+                        <select
+                          aria-label="Backtest sample"
+                          className="rounded-md border border-[var(--line)] bg-[var(--background)] px-2 py-1 text-xs"
+                          value={backtestWindow}
+                          disabled={busy}
+                          onChange={(event) => {
+                            setBacktestWindow(Number(event.target.value));
+                            setBacktest(null);
+                            setBacktestError("");
+                          }}
+                        >
+                          <option value={312}>48 hours</option>
+                          <option value={792}>7 days</option>
+                        </select>
+                      )}
+                      {!trendBacktest && <select
+                        aria-label="Backtest base take profit"
+                        className="rounded-md border border-[var(--line)] bg-[var(--background)] px-2 py-1 text-xs"
+                        value={backtestTp}
+                        disabled={busy}
+                        onChange={(event) => {
+                          setBacktestTp(event.target.value);
+                          setBacktest(null);
+                          setBacktestError("");
+                        }}
+                      >
+                        <option value="">Bot TP setting</option>
+                        <option value="2">2R base TP</option>
+                        <option value="3">3R base TP</option>
+                      </select>}
+                      <Button type="button" size="sm" variant="secondary" disabled={!symbol || busy} onClick={runBacktest}>
+                        Run backtest
+                      </Button>
+                    </div>
                   )}
                 />
                 <div className="grid gap-4 p-4">
+                  {backtestError && <p role="alert" className="text-xs text-[var(--negative)]">{backtestError}</p>}
                   {backtest ? (
                     <>
                       <div className="grid grid-cols-2 gap-px overflow-hidden rounded-[var(--radius)] bg-[var(--line)] sm:grid-cols-4">
@@ -745,14 +837,35 @@ export function DashboardConsole() {
                           <p className="mt-1 font-mono text-xl font-bold">{formatNumber(backtest.summary.win_rate)}%</p>
                         </div>
                         <div className="bg-[var(--background)] p-4">
-                          <p className="text-[10px] uppercase tracking-[0.1em] text-[var(--muted)]">Realized</p>
+                          <p className="text-[10px] uppercase tracking-[0.1em] text-[var(--muted)]">Net PnL</p>
                           <p className={`mt-1 font-mono text-xl font-bold ${pnlColor(backtest.summary.realized_pnl)}`}>{formatNumber(backtest.summary.realized_pnl)}</p>
                         </div>
                         <div className="bg-[var(--background)] p-4">
-                          <p className="text-[10px] uppercase tracking-[0.1em] text-[var(--muted)]">Total profit</p>
-                          <p className={`mt-1 font-mono text-xl font-bold ${pnlColor(backtest.summary.total_profit)}`}>{formatNumber(backtest.summary.total_profit)}</p>
+                          <p className="text-[10px] uppercase tracking-[0.1em] text-[var(--muted)]">Closed-trade drawdown</p>
+                          <p className="mt-1 font-mono text-xl font-bold">{formatNumber(backtest.summary.max_closed_trade_drawdown_percent)}%</p>
                         </div>
                       </div>
+                      <div className="text-xs text-[var(--muted)]">
+                        Profit factor {backtest.summary.profit_factor === null ? "—" : formatNumber(backtest.summary.profit_factor)}
+                        {" · "}{backtest.assumptions.execution_interval} execution candles
+                      </div>
+                      {backtest.by_year && backtest.by_year.length > 0 && (
+                        <ul className="grid gap-1 text-xs text-[var(--muted)]">
+                          {backtest.by_year.map((row) => (
+                            <li key={row.year} className="flex justify-between gap-3">
+                              <span>{row.year} · {row.trades} trades · {row.wins} wins</span>
+                              <span className={pnlColor(row.pnl)}>{formatNumber(row.pnl)} USDT</span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                      {!backtest.summary.trades && backtest.top_entry_blocks.length > 0 && (
+                        <ul className="grid gap-1 text-xs text-[var(--muted)]">
+                          {backtest.top_entry_blocks.map(({ reason, candles }) => (
+                            <li key={reason}>{reason} ({candles} candles)</li>
+                          ))}
+                        </ul>
+                      )}
                       <div className="grid gap-2">
                         {backtest.trades.slice().reverse().slice(0, 8).map((trade, index) => (
                           <div key={`${trade.opened_at_ms}-${index}`} className="rounded-[var(--radius)] border border-[var(--line)] p-3 text-xs">

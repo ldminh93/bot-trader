@@ -1,12 +1,14 @@
 import logging
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from celery import shared_task
 from django.conf import settings
-from django.db.models import Sum
+from django.db import connections
+from django.db.models import Exists, OuterRef, Q, Sum
 from django.utils import timezone
 from redis import Redis
 
@@ -22,14 +24,34 @@ from .services.early_exit_service import (
     evaluate_early_exit,
     opposite_entry_has_new_candle_confirmation,
 )
-from .services.market_snapshot_service import collect_market_snapshot
+from .services.market_snapshot_service import _closed_candles, collect_market_snapshot
+from .services.market_feed_service import (
+    MarketDataUnavailable,
+    executable_entry_price,
+    latest_mark_quote,
+    paper_exit_price,
+)
 from .services.position_sync_service import (
     sync_master_close_to_followers,
     sync_master_sl_update_to_followers,
     sync_master_trade_to_followers,
 )
 from .services.risk_service import RiskLimitExceeded, calculate_risk_plan
-from .services.signal_service import MA_STACK_REVERSAL_REASON_PREFIX, entry_location_block_reason
+from .services.signal_service import MA_STACK_REVERSAL_REASON_PREFIX
+from .services.binance_service import BinanceService
+from .services.trend_strategy_service import (
+    SPECS as TREND_SPECS,
+    TREND_KLINE_LIMIT,
+    TREND_TAGS,
+    channel_states,
+    entry_side as trend_entry_side,
+    spec_for_trade,
+    stop_hit as trend_stop_hit,
+    target_hit as trend_target_hit,
+    trend_biases,
+    trend_plan,
+)
+from .services.entry_quality_service import entry_quality_block, target_r_multiple
 from .services.websocket_service import broadcast_user_update
 from .services.discord_alert_service import send_discord_alert
 
@@ -87,54 +109,56 @@ def _consecutive_losses(config: TradingBotConfig) -> int:
     return count
 
 
-def _suppressed_tags(config: TradingBotConfig, setup_tags: list[str]) -> list[str]:
-    """Return tags whose last 20+ closed trades have a win rate below 40%."""
-    MIN_TRADES = 20
-    MIN_WIN_RATE = 0.40
+def _suppressed_tags(config: TradingBotConfig, setup_tags: list[str], side: str, is_paper: bool) -> list[str]:
+    """Return tags with negative net PnL over 20 comparable closed trades."""
+    pending = {tag: [] for tag in setup_tags}
+    if not pending:
+        return []
+    history = Trade.objects.filter(
+        user=config.user, symbol=config.symbol, side=side, is_paper=is_paper,
+        status=Trade.Status.CLOSED,
+    ).order_by("-closed_at").values_list("setup_tags", "realized_pnl")
     suppressed = []
-    for tag in setup_tags:
-        pnl_values = list(
-            Trade.objects.filter(
-                user=config.user,
-                setup_tags__contains=[tag],
-                status=Trade.Status.CLOSED,
-            )
-            .order_by("-opened_at")
-            .values_list("realized_pnl", flat=True)[:MIN_TRADES]
-        )
-        if len(pnl_values) >= MIN_TRADES:
-            wins = sum(1 for pnl in pnl_values if float(pnl) > 0)
-            if wins / len(pnl_values) < MIN_WIN_RATE:
-                suppressed.append(tag)
+    for trade_tags, pnl in history.iterator(chunk_size=100):
+        for tag in pending.keys() & set(trade_tags or []):
+            values = pending[tag]
+            values.append(pnl)
+            if len(values) == 20:
+                if sum(values) < 0:
+                    suppressed.append(tag)
+                del pending[tag]
+        if not pending:
+            break
     return suppressed
 
 
-def _is_symbol_losing(config: TradingBotConfig) -> bool:
-    """True when this symbol's last 20+ closed trades have a win rate below 40%."""
+def _is_symbol_losing(config: TradingBotConfig, is_paper: bool) -> bool:
+    """True when the symbol has negative net PnL over 20 trades in this mode."""
     MIN_TRADES = 20
-    MIN_WIN_RATE = 0.40
     pnl_values = list(
         Trade.objects.filter(
             user=config.user,
             symbol=config.symbol,
+            is_paper=is_paper,
             status=Trade.Status.CLOSED,
         )
-        .order_by("-opened_at")
+        .order_by("-closed_at")
         .values_list("realized_pnl", flat=True)[:MIN_TRADES]
     )
-    if len(pnl_values) < MIN_TRADES:
-        return False
-    wins = sum(1 for pnl in pnl_values if float(pnl) > 0)
-    return wins / len(pnl_values) < MIN_WIN_RATE
+    return len(pnl_values) == MIN_TRADES and sum(pnl_values) < 0
 
 
 def daily_loss_reached(config: TradingBotConfig) -> bool:
     if not config.daily_loss_limit_enabled or config.max_daily_loss_percent <= 0:
         return False
     today = timezone.now().date()
+    is_paper = not (
+        config.live_mode_requested and settings.ENABLE_LIVE_TRADING and not settings.TRADING_FIXED_SYMBOLS
+    )
     realized = (
         Trade.objects.filter(
             user=config.user,
+            is_paper=is_paper,
             closed_at__date=today,
             status=Trade.Status.CLOSED,
         ).aggregate(total=Sum("realized_pnl"))["total"]
@@ -144,17 +168,22 @@ def daily_loss_reached(config: TradingBotConfig) -> bool:
     return realized <= -limit
 
 
-def process_config(config: TradingBotConfig) -> None:
-    evaluation = collect_market_snapshot(config)
+def process_config(config: TradingBotConfig, evaluation=None) -> None:
+    if evaluation is None:
+        evaluation = collect_market_snapshot(config)
     snapshot = evaluation.snapshot
     signal_indicators = evaluation.indicators
     metrics = evaluation.metrics
+    if metrics.get("source") == "mock" or metrics["price"] <= 0:
+        return
+    fixed_symbols = settings.TRADING_FIXED_SYMBOLS
+    streamed_symbol = config.symbol in fixed_symbols
+    if streamed_symbol:
+        mark = latest_mark_quote(config.symbol)
+        if mark is None:
+            return
+        metrics = {**metrics, **mark}
     signal = evaluation.signal
-    # The MA-stack reversal pattern (see score_signal) fires independently of
-    # the normal trend-confirmation gates by design, with its own forced
-    # SL/TP — so the pre-entry filters below that assume an already-confirmed
-    # trend (TF alignment, MA7 slope, MA7/MA25 distance) don't apply to it.
-    is_ma_stack_reversal = signal.forced_stop_loss_percent is not None
     broadcast_user_update(config.user_id, "snapshot", MarketSnapshotSerializer(snapshot).data)
 
     open_trade = Trade.objects.filter(
@@ -182,7 +211,7 @@ def process_config(config: TradingBotConfig) -> None:
         )
 
         # Partial entry scale-in: add remaining quantity when price confirms above/below MA7
-        if config.partial_entry_enabled and not open_trade.partial_entry_filled:
+        if not fixed_symbols and config.partial_entry_enabled and not open_trade.partial_entry_filled:
             price_f = float(metrics["price"])
             ma7_f = float(signal_indicators.ma7)
             pct = Decimal(str(config.partial_entry_size_pct))
@@ -243,10 +272,13 @@ def process_config(config: TradingBotConfig) -> None:
         # (LiveTradingService.update_trade(follow_master=True) below only
         # reconciles exchange fills for it, it doesn't decide a new SL step).
         is_follower = not config.user.is_staff
-        passive_follower = open_trade.is_paper and is_follower
+        passive_follower = (
+            open_trade.is_paper and is_follower
+            and (not streamed_symbol or open_trade.open_reason != "Manual entry")
+        )
         if passive_follower:
             PaperTradingService.refresh_unrealized_pnl(open_trade, metrics["price"])
-        elif open_trade.is_paper:
+        elif open_trade.is_paper and not streamed_symbol:
             PaperTradingService.update_trade(
                 open_trade,
                 metrics["price"],
@@ -256,7 +288,7 @@ def process_config(config: TradingBotConfig) -> None:
                 early_breakeven_r=early_be,
                 lock_profit_r=lock_pr,
             )
-        else:
+        elif not open_trade.is_paper:
             credential = getattr(config.user, "binance_credential", None)
             LiveTradingService(credential, config).update_trade(
                 open_trade,
@@ -328,7 +360,10 @@ def process_config(config: TradingBotConfig) -> None:
                 signal.short_score,
             )
             if early_exit.should_close:
-                close_price = Decimal(str(metrics["price"]))
+                price_for_exit = metrics["price"]
+                if streamed_symbol and open_trade.is_paper:
+                    price_for_exit = paper_exit_price(config.symbol, open_trade.side, price_for_exit)
+                close_price = Decimal(str(price_for_exit))
                 if open_trade.is_paper:
                     PaperTradingService.close_trade(
                         open_trade,
@@ -356,6 +391,8 @@ def process_config(config: TradingBotConfig) -> None:
     if signal.signal == "NO_TRADE":
         if signal.blocked_gate:
             record_rejection(config, evaluation, signal.blocked_gate)
+        return
+    if not config.is_running or (fixed_symbols and not streamed_symbol):
         return
 
     if not config.user.is_staff:
@@ -418,140 +455,56 @@ def process_config(config: TradingBotConfig) -> None:
         record_rejection(config, evaluation, GateCode.MAX_POSITIONS)
         return
 
-    price = metrics["price"]
-
-    # ATR minimum-percent filter
-    if float(config.atr_min_percent) > 0 and price > 0:
-        atr_pct = signal_indicators.atr / price * 100
-        if atr_pct < float(config.atr_min_percent):
-            create_log(
-                config,
-                BotLog.Level.INFO,
-                f"Entry skipped: ATR ({atr_pct:.3f}% of price) is below the "
-                f"{float(config.atr_min_percent):.2f}% minimum — market is too quiet.",
-            )
-            record_rejection(config, evaluation, GateCode.ATR_MIN)
+    use_live = bool(config.live_mode_requested and settings.ENABLE_LIVE_TRADING and not fixed_symbols)
+    if streamed_symbol:
+        last_close_ms = signal_indicators.candles[-1]["close_timestamp"]
+        candle_close = datetime.fromtimestamp(last_close_ms / 1000, tz=UTC)
+        if timezone.now() - candle_close > timedelta(seconds=45):
             return
-
-    # Regime filter — block entries in choppy or pullback conditions
-    if getattr(config, "block_choppy_entries", False) and not is_ma_stack_reversal:
-        regime = snapshot.payload.get("regime", "")
-        if regime in {"CHOPPY", "PULLBACK"}:
-            create_log(
-                config,
-                BotLog.Level.INFO,
-                f"Entry skipped: regime is {regime.lower()} — signal TF trend is not strong enough "
-                f"(state:{snapshot.trend.lower()}).",
-            )
-            record_rejection(config, evaluation, GateCode.REGIME_CHOPPY)
+        if Trade.objects.filter(
+            user=config.user, symbol=config.symbol, is_paper=True, opened_at__gte=candle_close,
+        ).exists():
             return
+    try:
+        price = executable_entry_price(config.symbol, signal.signal, metrics["price"])
+    except MarketDataUnavailable as exc:
+        create_log(config, BotLog.Level.INFO, f"Entry skipped: {exc}")
+        return
 
-    # MA-stack reversal is a counter-trend catch-the-knife pattern with its own
-    # wide forced stop loss (see score_signal); it skips the choppy/pullback
-    # filter above by design, but a HIGH_VOLATILITY regime (ATR spiking) means
-    # the reversal is being caught inside a blow-off move rather than a normal
-    # rollover, stacking two independent risks on top of each other.
-    if is_ma_stack_reversal and snapshot.payload.get("regime", "") == "HIGH_VOLATILITY":
-        create_log(
-            config,
-            BotLog.Level.INFO,
-            "Entry skipped: MA-stack reversal signal during HIGH_VOLATILITY regime — "
-            "catching a reversal in a volatility spike is too risky for this pattern.",
-        )
-        record_rejection(config, evaluation, GateCode.REVERSAL_HIGH_VOL)
+    quality_block = entry_quality_block(config, signal, signal_indicators, metrics, snapshot.payload, price)
+    if quality_block:
+        gate, block_reason = quality_block
+        create_log(config, BotLog.Level.INFO, f"Entry skipped: {block_reason}")
+        record_rejection(config, evaluation, gate)
+        return
+    if not config.allow_grade_d_entries and str(snapshot.payload.get("trade_grade", "D")).upper() == "D":
+        create_log(config, BotLog.Level.INFO, "Entry skipped: setup is grade D and grade D entries are disabled.")
+        record_rejection(config, evaluation, GateCode.GRADE_D)
         return
 
     # Auto-suppress setup tags with poor historical win rate
     if config.auto_suppress_losing_tags:
         snapshot_tags = snapshot.payload.get("setup_tags", [])
-        bad_tags = _suppressed_tags(config, snapshot_tags)
+        bad_tags = _suppressed_tags(config, snapshot_tags, signal.signal, not use_live)
         if bad_tags:
             create_log(
                 config,
                 BotLog.Level.INFO,
-                f"Entry skipped: setup tag(s) {', '.join(bad_tags)} have <40% win rate "
-                f"over the last 20 trades.",
+                f"Entry skipped: setup tag(s) {', '.join(bad_tags)} have negative net PnL "
+                f"over the last 20 comparable trades.",
             )
             record_rejection(config, evaluation, GateCode.SUPPRESSED_TAG)
             return
 
     # Auto-suppress symbols with poor historical win rate
-    if config.auto_suppress_losing_symbols and _is_symbol_losing(config):
+    if config.auto_suppress_losing_symbols and _is_symbol_losing(config, not use_live):
         create_log(
             config,
             BotLog.Level.INFO,
-            f"Entry skipped: {config.symbol} has <40% win rate over its last 20 trades.",
+            f"Entry skipped: {config.symbol} has negative net PnL over its last 20 trades in this mode.",
         )
         record_rejection(config, evaluation, GateCode.SUPPRESSED_SYMBOL)
         return
-
-    # Minimum confidence filter — confidence_score is built from long/short_score
-    # plus trend-alignment/confirmation bonuses (see build_execution_profile).
-    # The MA-stack reversal pattern scores 0 by design (it fires before
-    # confirmation) and only ever picks up incidental bonuses on top, so it
-    # will almost always read as low-confidence — that's intentional: this
-    # filter is the user's explicit override to require a minimum confidence
-    # on every entry, MA-stack reversal included, even if that means the
-    # pattern effectively never fires while the setting is on.
-    if config.min_confidence_to_trade > 0:
-        confidence_score = int(snapshot.payload.get("confidence_score", 0))
-        if confidence_score < config.min_confidence_to_trade:
-            create_log(
-                config,
-                BotLog.Level.INFO,
-                f"Entry skipped: confidence {confidence_score} is below minimum "
-                f"{config.min_confidence_to_trade}.",
-            )
-            record_rejection(config, evaluation, GateCode.MIN_CONFIDENCE)
-            return
-
-    if not config.allow_grade_d_entries:
-        trade_grade = str(snapshot.payload.get("trade_grade", "D")).upper()
-        if trade_grade == "D":
-            create_log(
-                config,
-                BotLog.Level.INFO,
-                "Entry skipped: setup is grade D and grade D entries are disabled.",
-            )
-            record_rejection(config, evaluation, GateCode.GRADE_D)
-            return
-
-    # Volatility spike filter
-    if float(config.atr_spike_max_ratio) > 0 and signal_indicators.atr_ma20 > 0:
-        ratio = signal_indicators.atr / signal_indicators.atr_ma20
-        if ratio > float(config.atr_spike_max_ratio):
-            create_log(config, BotLog.Level.INFO,
-                f"Entry skipped: ATR spike ({ratio:.2f}× ATR MA20) exceeds max "
-                f"{float(config.atr_spike_max_ratio):.1f}×.")
-            record_rejection(config, evaluation, GateCode.ATR_SPIKE)
-            return
-
-    # Funding rate filter
-    if float(config.funding_rate_threshold) > 0:
-        funding = float(metrics["funding_rate"])
-        threshold = float(config.funding_rate_threshold)
-        if signal.signal == "LONG" and funding > threshold:
-            create_log(config, BotLog.Level.INFO,
-                f"Entry skipped: funding rate {funding:.6f} is too high for LONG "
-                f"(max {threshold:.6f}).")
-            record_rejection(config, evaluation, GateCode.FUNDING)
-            return
-        if signal.signal == "SHORT" and funding < -threshold:
-            create_log(config, BotLog.Level.INFO,
-                f"Entry skipped: funding rate {funding:.6f} is too negative for SHORT "
-                f"(min -{threshold:.6f}).")
-            record_rejection(config, evaluation, GateCode.FUNDING)
-            return
-
-    # Multi-timeframe alignment score
-    if config.min_tf_alignment_score > 0 and not is_ma_stack_reversal:
-        tf_score = snapshot.payload.get("tf_alignment_score", 0)
-        if tf_score < config.min_tf_alignment_score:
-            create_log(config, BotLog.Level.INFO,
-                f"Entry skipped: TF alignment score {tf_score}/3 is below "
-                f"minimum {config.min_tf_alignment_score}.")
-            record_rejection(config, evaluation, GateCode.TF_ALIGNMENT)
-            return
 
     # Re-entry cooldown after stop loss
     if config.sl_cooldown_candles > 0:
@@ -576,58 +529,12 @@ def process_config(config: TradingBotConfig) -> None:
                 record_rejection(config, evaluation, GateCode.SL_COOLDOWN)
                 return
 
-    # Volume spike filter — signal candle must show strong volume
-    if float(config.volume_spike_multiplier) > 0 and signal_indicators.volume_ma20 > 0:
-        volume_ratio = signal_indicators.volume / signal_indicators.volume_ma20
-        if volume_ratio < float(config.volume_spike_multiplier):
-            create_log(config, BotLog.Level.INFO,
-                f"Entry skipped: signal candle volume ({volume_ratio:.2f}× MA20) is below "
-                f"the {float(config.volume_spike_multiplier):.1f}× spike minimum.")
-            record_rejection(config, evaluation, GateCode.VOLUME_SPIKE)
-            return
-
-    # MA7 slope filter — require trend momentum in signal direction
-    if float(config.ma_slope_min_pct) > 0 and not is_ma_stack_reversal:
-        ma7_slope = snapshot.payload.get("ma7_slope_pct", 0)
-        required = float(config.ma_slope_min_pct)
-        if signal.signal == "LONG" and ma7_slope < required:
-            create_log(config, BotLog.Level.INFO,
-                f"Entry skipped: MA7 slope ({ma7_slope:+.4f}%/candle) is below "
-                f"minimum +{required:.4f}%/candle (trend too flat for LONG).")
-            record_rejection(config, evaluation, GateCode.MA7_SLOPE)
-            return
-        if signal.signal == "SHORT" and ma7_slope > -required:
-            create_log(config, BotLog.Level.INFO,
-                f"Entry skipped: MA7 slope ({ma7_slope:+.4f}%/candle) is above "
-                f"-{required:.4f}%/candle (trend too flat for SHORT).")
-            record_rejection(config, evaluation, GateCode.MA7_SLOPE)
-            return
-
     execution_payload = snapshot.payload
     effective_leverage = int(execution_payload.get("effective_leverage") or config.leverage)
-    tp_r_multiple = float(execution_payload.get("tp_r_multiple") or config.atr_multiplier_tp)
+    tp_r_multiple = target_r_multiple(
+        config, signal_indicators.adx, float(execution_payload.get("tp_r_multiple") or config.atr_multiplier_tp),
+    )
 
-    # Dynamic TP based on ADX strength
-    if config.adx_tp_high_threshold > 0 and signal_indicators.adx >= config.adx_tp_high_threshold:
-        tp_r_multiple = min(round(tp_r_multiple * 1.33, 2), 6.0)
-    elif config.adx_tp_low_threshold > 0 and signal_indicators.adx <= config.adx_tp_low_threshold:
-        tp_r_multiple = max(round(tp_r_multiple * 0.67, 2), 1.5)
-    location_reason = None
-    if config.pullback_entry_enabled and not is_ma_stack_reversal:
-        location_reason = entry_location_block_reason(
-            signal.signal,
-            price,
-            signal_indicators.ma7,
-            signal_indicators.ma25,
-            signal_indicators.atr,
-            float(config.max_entry_distance_atr),
-        )
-    if location_reason:
-        create_log(config, BotLog.Level.INFO, f"Entry skipped: {location_reason}")
-        record_rejection(config, evaluation, GateCode.ENTRY_LOCATION)
-        return
-
-    use_live = bool(config.live_mode_requested and settings.ENABLE_LIVE_TRADING)
     account_balance = float(config.paper_balance)
     live_service = None
     if use_live:
@@ -721,8 +628,8 @@ def process_config(config: TradingBotConfig) -> None:
         )
     )
     # Compute initial entry quantity (partial entry scaling)
-    initial_quantity = plan.quantity
-    is_partial = config.partial_entry_enabled
+    initial_quantity = Decimal(str(plan.quantity))
+    is_partial = config.partial_entry_enabled and not fixed_symbols
     if is_partial:
         pct = float(config.partial_entry_size_pct)
         initial_quantity = plan.quantity * Decimal(str(pct / 100))
@@ -835,6 +742,8 @@ def prune_signal_decisions() -> None:
 
 @shared_task
 def auto_register_top_movers() -> None:
+    if settings.TRADING_FIXED_SYMBOLS:
+        return
     for settings_obj in AutoScannerSettings.objects.filter(enabled=True).select_related("user"):
         try:
             sync_top_movers_to_scanner(settings_obj.user, settings_obj.top_n, settings_obj.quote_asset)
@@ -857,25 +766,15 @@ def auto_register_top_movers() -> None:
                 )
 
 
-def _run_bot_cycle(config: TradingBotConfig) -> None:
+@contextmanager
+def bot_config_lock(config: TradingBotConfig):
     lock_key = f"trading:cycle:{config.pk}"
     lock_token = uuid.uuid4().hex
     if not redis_client.set(lock_key, lock_token, nx=True, ex=60):
+        yield False
         return
     try:
-        process_config(config)
-    except Exception as exc:
-        logger.exception("Bot cycle failed for config %s", config.pk)
-        try:
-            create_log(config, BotLog.Level.ERROR, f"Bot cycle failed: {exc}")
-        except Exception:
-            # Recording the failure must never itself raise (e.g. if the
-            # WebSocket broadcast or Discord alert backend is unreachable) —
-            # doing so would escape this except block and, since every config's
-            # cycle runs in this same helper, abort the remaining configs in
-            # this pass. The exception is already captured by logger.exception
-            # above.
-            logger.exception("Failed to record bot-cycle failure log for config %s", config.pk)
+        yield True
     finally:
         redis_client.eval(
             """
@@ -890,13 +789,297 @@ def _run_bot_cycle(config: TradingBotConfig) -> None:
         )
 
 
+def _run_bot_cycle(config: TradingBotConfig, handler=None) -> None:
+    with bot_config_lock(config) as acquired:
+        if not acquired:
+            return
+        try:
+            if handler is None:
+                process_config(config)
+            else:
+                handler(config)
+        except Exception as exc:
+            logger.exception("Bot cycle failed for config %s", config.pk)
+            try:
+                create_log(config, BotLog.Level.ERROR, f"Bot cycle failed: {exc}")
+            except Exception:
+                logger.exception("Failed to record bot-cycle failure log for config %s", config.pk)
+
+
+def _trend_mark(config: TradingBotConfig) -> float | None:
+    if config.symbol in settings.TRADING_FIXED_SYMBOLS:
+        mark = latest_mark_quote(config.symbol)
+        return float(mark["price"]) if mark else None
+    candles = BinanceService().fetch_klines(config.symbol, "1m", 1, require_real=True)
+    return float(candles[-1]["close"]) if candles else None
+
+
+def _trend_exit_price(config: TradingBotConfig, side: str, mark: float) -> float:
+    if config.symbol in settings.TRADING_FIXED_SYMBOLS:
+        return float(paper_exit_price(config.symbol, side, mark))
+    return mark
+
+
+def _close_trend_trade(config: TradingBotConfig, trade: Trade, mark: float, reason: str) -> None:
+    PaperTradingService.close_trade(trade, Decimal(str(_trend_exit_price(config, trade.side, mark))), reason)
+    create_log(
+        config, BotLog.Level.INFO,
+        f"Paper {trade.side} closed at {trade.exit_price} ({reason}). Net PnL {trade.realized_pnl:+.4f} USDT.",
+        category=BotLog.Category.TRADE,
+    )
+    broadcast_user_update(config.user_id, "position", TradeSerializer(trade).data)
+
+
+def _manage_trend_trade(config: TradingBotConfig, trade: Trade, mark: float) -> bool:
+    """Apply the fixed stop and the one-time partial take profit. True if closed."""
+    spec = spec_for_trade(trade)
+    if trend_stop_hit(trade.side, mark, float(trade.stop_loss)):
+        _close_trend_trade(config, trade, mark, "Breakeven stop" if trade.tp1_hit else "Stop loss")
+        return True
+    if spec.partial_r and not trade.tp1_hit and trend_target_hit(trade.side, mark, float(trade.take_profit_1)):
+        price = Decimal(str(_trend_exit_price(config, trade.side, mark)))
+        PaperTradingService._partial_close(trade, price, Decimal(str(spec.partial_fraction)))
+        trade.tp1_hit = True
+        trade.breakeven_moved = True
+        trade.stop_loss = trade.entry_price
+        PaperTradingService.refresh_unrealized_pnl(trade, mark)
+        trade.save()
+        create_log(
+            config, BotLog.Level.INFO,
+            f"Paper {trade.side} took {spec.partial_fraction:.0%} at {price} (+{spec.partial_r:g}R); "
+            f"stop moved to entry {trade.entry_price}.",
+            category=BotLog.Category.TRADE,
+        )
+        broadcast_user_update(config.user_id, "position", TradeSerializer(trade).data)
+        return False
+    PaperTradingService.refresh_unrealized_pnl(trade, mark)
+    return False
+
+
+def _open_trend_trade(config: TradingBotConfig, spec, side: str, state, mark: float) -> None:
+    if config.live_mode_requested:
+        create_log(config, BotLog.Level.WARNING, f"{spec.label} mode is paper only. Live entry skipped.")
+        return
+    if (side == "LONG" and not config.enable_long) or (side == "SHORT" and not config.enable_short):
+        return
+    if daily_loss_reached(config):
+        create_log(config, BotLog.Level.WARNING, "Daily loss limit reached. New entries are blocked.")
+        return
+    open_count = Trade.objects.filter(user=config.user, status=Trade.Status.OPEN).count()
+    if open_count >= config.max_open_positions:
+        create_log(
+            config, BotLog.Level.INFO,
+            f"Maximum open positions reached ({open_count}/{config.max_open_positions}).",
+        )
+        return
+    price = float(executable_entry_price(config.symbol, side, mark))
+    stop = state.initial_stop(side)
+    plan = trend_plan(
+        side, price, stop, float(config.paper_balance), float(config.risk_per_trade_percent),
+        int(config.leverage), spec.partial_r,
+        float(config.position_margin_usdt) if config.position_margin_usdt else None,
+    )
+    if plan is None:
+        create_log(config, BotLog.Level.INFO, f"{spec.label} {side} skipped: price already beyond the stop.")
+        return
+    channel = state.entry_high if side == "LONG" else state.entry_low
+    reason = (
+        f"{spec.label} {side}: {spec.interval} close {state.close:.6f} broke the {spec.entry_channel}-candle "
+        f"{'high' if side == 'LONG' else 'low'} {channel:.6f}; stop {spec.stop_atr:g} ATR ({state.atr:.6f})"
+    )
+    trade = PaperTradingService.open_trade(
+        config.user, config, side, price, plan, reason, [spec.tag], int(config.leverage),
+    )
+    target_note = (
+        f"take {spec.partial_fraction:.0%} at {plan.take_profit_1:.6f} (+{spec.partial_r:g}R) then stop to entry"
+        if spec.partial_r else "no take profit"
+    )
+    create_log(
+        config, BotLog.Level.INFO,
+        f"Paper {side} opened at {price:.6f} ({spec.label}), stop {stop:.6f}, risk {plan.risk_amount:.2f} USDT, "
+        f"{target_note}; exit on the {spec.exit_channel}-candle channel.",
+        category=BotLog.Category.TRADE,
+    )
+    broadcast_user_update(config.user_id, "position", TradeSerializer(trade).data)
+
+
+def process_trend_config(config: TradingBotConfig, now_ms: int | None = None) -> None:
+    """One bot cycle for a channel-breakout mode (see trend_strategy_service).
+
+    An open trend trade is managed by the rules of the mode that opened it, also
+    after the config was switched to another mode; new entries only come from
+    the config's current mode.
+    """
+    open_trade = Trade.objects.filter(user=config.user, symbol=config.symbol, status=Trade.Status.OPEN).first()
+    if open_trade is not None and (spec_for_trade(open_trade) is None or not open_trade.is_paper):
+        return  # a classic or live trade keeps its own management
+    spec = spec_for_trade(open_trade) if open_trade is not None else TREND_SPECS.get(config.strategy_mode)
+    if spec is None:
+        return
+    mark = _trend_mark(config)
+    if mark is None:
+        return
+    if open_trade is not None and _manage_trend_trade(config, open_trade, mark):
+        open_trade = None
+
+    client = BinanceService()
+    candles = _closed_candles(client.trading_klines(config.symbol, spec.interval, spec.kline_limit))
+    states = channel_states(candles, spec)
+    state = states[-1] if states else None
+    if state is None:
+        return
+    bar_key = f"trend:{spec.mode}:bar:{config.pk}"
+    last_seen = redis_client.get(bar_key)
+    if last_seen is not None and int(last_seen) >= state.close_timestamp:
+        return
+    if open_trade is not None and state.exit_signal(open_trade.side):
+        _close_trend_trade(config, open_trade, mark, f"{spec.exit_channel}-candle channel exit")
+        open_trade = None
+    if open_trade is None and spec.mode != config.strategy_mode:
+        spec = TREND_SPECS.get(config.strategy_mode)
+        if spec is None:
+            redis_client.set(bar_key, state.close_timestamp, ex=SPEC_KEY_TTL)
+            return
+        candles = _closed_candles(client.trading_klines(config.symbol, spec.interval, spec.kline_limit))
+        state = channel_states(candles, spec)[-1]
+        if state is None:
+            return
+    bias = None
+    if spec.trend_filter:
+        candles_4h = _closed_candles(client.trading_klines(config.symbol, "4h", TREND_KLINE_LIMIT))
+        bias = trend_biases(candles_4h, [state.close_timestamp])[0]
+    now_ms = now_ms if now_ms is not None else int(timezone.now().timestamp() * 1000)
+    fresh = now_ms - state.close_timestamp <= spec.entry_max_delay_ms
+    side = trend_entry_side(state, spec, bias)
+    if open_trade is None and side and fresh and config.is_running:
+        _open_trend_trade(config, spec, side, state, mark)
+    redis_client.set(bar_key, state.close_timestamp, ex=SPEC_KEY_TTL)
+    redis_client.set(f"trend:{spec.mode}:bar:{config.pk}", state.close_timestamp, ex=SPEC_KEY_TTL)
+
+
+SPEC_KEY_TTL = 3 * 24 * 3600
+
+
+def _uses_trend_mode(config: TradingBotConfig) -> bool:
+    if config.strategy_mode in TREND_SPECS:
+        return True
+    open_trade = Trade.objects.filter(user=config.user, symbol=config.symbol, status=Trade.Status.OPEN).first()
+    return open_trade is not None and spec_for_trade(open_trade) is not None
+
+
+def _run_signal_cycle(config: TradingBotConfig) -> None:
+    if _uses_trend_mode(config):
+        _run_bot_cycle(config, _run_trend_cycle)
+        return
+    if config.symbol not in settings.TRADING_FIXED_SYMBOLS:
+        _run_bot_cycle(config)
+        return
+    # Slow REST reads should not hold the position lock needed by the price task.
+    try:
+        evaluation = collect_market_snapshot(config)
+    except MarketDataUnavailable as exc:
+        logger.warning("Market data unavailable for %s: %s", config.symbol, exc)
+        return
+    except Exception:
+        logger.exception("Failed to evaluate %s", config.symbol)
+        return
+
+    def process_evaluation(current_config):
+        current_config.refresh_from_db(fields=["is_running"])
+        process_config(current_config, evaluation)
+
+    _run_bot_cycle(config, process_evaluation)
+
+
 @shared_task
 def run_active_bots() -> None:
-    configs = list(TradingBotConfig.objects.filter(is_running=True).select_related("user"))
+    configs = TradingBotConfig.objects.select_related("user")
+    if settings.TRADING_FIXED_SYMBOLS:
+        configs = configs.alias(has_open=Exists(_open_trades_for_config())).filter(
+            Q(is_running=True, symbol__in=settings.TRADING_FIXED_SYMBOLS) | Q(has_open=True),
+        )
+    else:
+        configs = configs.filter(is_running=True)
+    configs = list(configs)
     if not configs:
         return
     with ThreadPoolExecutor(max_workers=min(len(configs), MAX_CONCURRENT_BOT_CYCLES)) as pool:
         # list(...) forces every submitted cycle to complete (and any exception
         # from outside _run_bot_cycle's own try/except, e.g. a Redis connection
         # error, to surface) before this task returns.
-        list(pool.map(_run_bot_cycle, configs))
+        list(pool.map(_run_signal_cycle_in_thread, configs))
+
+
+def _run_signal_cycle_in_thread(config: TradingBotConfig) -> None:
+    # Each pool thread opens its own Django DB connection; close it when the
+    # cycle ends, or every run leaks connections until Postgres refuses more.
+    try:
+        _run_signal_cycle(config)
+    finally:
+        connections.close_all()
+
+
+def _open_trades_for_config():
+    return Trade.objects.filter(
+        user_id=OuterRef("user_id"), symbol=OuterRef("symbol"), status=Trade.Status.OPEN,
+    )
+
+
+def _run_trend_cycle(config: TradingBotConfig) -> None:
+    try:
+        process_trend_config(config)
+    except MarketDataUnavailable as exc:
+        logger.warning("Trend-mode data unavailable for %s: %s", config.symbol, exc)
+
+
+def _update_streamed_position(config: TradingBotConfig) -> None:
+    trade = Trade.objects.filter(
+        user_id=config.user_id, symbol=config.symbol, status=Trade.Status.OPEN, is_paper=True,
+    ).first()
+    mark = latest_mark_quote(config.symbol)
+    if trade is None or mark is None or mark["event_ms"] <= trade.opened_at.timestamp() * 1000:
+        return
+    if spec_for_trade(trade) is not None:
+        # Trend trades: fixed stop and one partial take profit, no trailing.
+        _manage_trend_trade(config, trade, float(mark["price"]))
+        return
+    snapshot = MarketSnapshot.objects.filter(
+        symbol=config.symbol, timeframe=config.timeframe_signal,
+        created_at__gte=timezone.now() - timedelta(minutes=2),
+    ).only("atr").first()
+    atr = float(snapshot.atr or 0) if snapshot else 0
+    PaperTradingService.update_trade(
+        trade, mark["price"], atr,
+        float(config.trailing_atr_multiplier) if config.use_trailing_stop else 0,
+        tp3_trailing_percent=float(config.tp3_trailing_percent),
+        early_breakeven_r=float(config.early_breakeven_r),
+        lock_profit_r=float(config.lock_profit_r),
+        execution_price=paper_exit_price(config.symbol, trade.side, mark["price"]),
+    )
+    if trade.status == Trade.Status.CLOSED:
+        if config.user.is_staff:
+            sync_master_close_to_followers(config, trade)
+        create_log(
+            config, BotLog.Level.INFO,
+            f"Paper {trade.side} closed at {trade.exit_price} ({trade.close_reason}). "
+            f"Net PnL {trade.realized_pnl:+.4f} USDT.",
+            category=BotLog.Category.TRADE,
+        )
+        broadcast_user_update(config.user_id, "position", TradeSerializer(trade).data)
+
+
+@shared_task
+def update_streamed_paper_positions() -> None:
+    symbols = settings.TRADING_FIXED_SYMBOLS
+    if not symbols:
+        return
+    open_paper_trades = _open_trades_for_config().filter(is_paper=True)
+    configs = TradingBotConfig.objects.filter(
+        symbol__in=symbols,
+    ).filter(
+        Q(user__is_staff=True)
+        | Q(Exists(open_paper_trades.filter(open_reason="Manual entry")))
+        | Q(*[Exists(open_paper_trades.filter(setup_tags__contains=[tag])) for tag in sorted(TREND_TAGS)], _connector=Q.OR),
+    ).filter(Exists(open_paper_trades)).select_related("user")
+    for config in configs:
+        _run_bot_cycle(config, _update_streamed_position)

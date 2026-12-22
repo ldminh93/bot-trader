@@ -2,17 +2,24 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 
+from django.conf import settings
+
 from apps.trading.models import MarketSnapshot, TradingBotConfig
 
 from .binance_service import BinanceService
 from .execution_profile_service import build_execution_profile
 from .indicator_service import IndicatorResult, calculate_indicators
+from .market_feed_service import MarketDataUnavailable
 from .opportunity_service import grade_from_context, opportunity_score
 from .signal_service import (
     LONG_FUNDING_ACCEPTABLE_RANGE,
     SHORT_FUNDING_ACCEPTABLE_RANGE,
     SignalResult,
+    ma25_direction,
+    score_ma25_reclaim,
     score_signal,
+    score_two_candle_long,
+    score_two_candle_short,
 )
 from .trend_service import TrendState, calculate_slope, detect_trend_state, explain_trend_state
 
@@ -94,6 +101,9 @@ def _setup_tags(
 
 def _oi_series(config: TradingBotConfig, metrics: dict) -> list[float]:
     current = float(metrics["open_interest"])
+    history = metrics.get("open_interest_history")
+    if history is not None:
+        return history or [current]
     history = list(
         MarketSnapshot.objects.filter(
             symbol=config.symbol,
@@ -114,54 +124,70 @@ def _oi_series(config: TradingBotConfig, metrics: dict) -> list[float]:
 def evaluate_market_conditions(
     config: TradingBotConfig,
     signal_candles: list[dict],
-    trend_candles: list[dict],
+    trend_candles: list[dict] | None,
     metrics: dict,
     oi_series: list[float] | None = None,
     bias_candles: list[dict] | None = None,
+    allow_reversals: bool | None = None,
+    ma25_reclaim: bool = False,
+    flexible_pullback: bool = False,
+    two_candle_long: bool = False,
+    two_candle_short: bool = False,
 ) -> tuple[IndicatorResult, SignalResult, list[str], object, object, list[str], dict]:
     adx_period = int(config.adx_period)
     signal_indicators = calculate_indicators(signal_candles, period=adx_period)
-    trend_indicators = calculate_indicators(trend_candles, period=adx_period)
-    oi_values = oi_series or _oi_series(config, metrics)
-    trend_state = detect_trend_state(
-        signal_indicators,
-        float(config.adx_min),
-        oi_values,
-    )
-    higher_trend_state = detect_trend_state(
-        trend_indicators,
-        float(config.adx_min),
-        oi_values,
-    )
+    trend_indicators = calculate_indicators(trend_candles, period=adx_period) if trend_candles is not None else None
+    oi_values = _oi_series(config, metrics) if oi_series is None else oi_series
+    adx_min = float(config.adx_min)
+    if ma25_reclaim and trend_indicators is not None:
+        trend_state = ma25_direction(signal_indicators, adx_min)
+        higher_trend_state = ma25_direction(trend_indicators, adx_min)
+        signal = score_ma25_reclaim(
+            config, signal_indicators, trend_state, higher_trend_state, allow_ma7=flexible_pullback,
+        )
+    else:
+        trend_state = detect_trend_state(signal_indicators, adx_min, oi_values)
+        higher_trend_state = (
+            detect_trend_state(trend_indicators, adx_min, oi_values) if trend_indicators is not None else TrendState.SIDEWAY
+        )
+        if two_candle_long:
+            signal = score_two_candle_long(signal_indicators.candles, trend_state)
+        elif two_candle_short:
+            signal = score_two_candle_short(signal_indicators.candles, trend_state)
+        else:
+            signal = score_signal(
+                signal_indicators,
+                trend_state,
+                metrics["open_interest_change_percent"],
+                metrics["funding_rate"],
+                metrics["top_ratio_direction"],
+                config.enable_long,
+                config.enable_short,
+                int(config.entry_score_threshold),
+                config.pullback_entry_enabled,
+                float(config.max_entry_distance_atr),
+                oi_values,
+                extended_move_lookback_candles=config.extended_move_lookback_candles,
+                extended_move_min_pct=float(config.extended_move_min_pct) / 100,
+                macro_extension_max_pct=float(config.macro_extension_max_pct) / 100,
+                long_window_move_lookback_candles=config.long_window_move_lookback_candles,
+                long_window_move_min_pct=float(config.long_window_move_min_pct) / 100,
+                short_extended_move_lookback_candles=config.short_extended_move_lookback_candles,
+                short_extended_move_fresh_extreme_buffer_pct=(
+                    float(config.short_extended_move_fresh_extreme_buffer_pct) / 100
+                ),
+                short_entry_score_threshold=config.short_entry_score_threshold,
+                short_funding_meaningful_threshold=float(config.short_funding_meaningful_threshold),
+                short_rsi_oversold_max=float(config.short_rsi_oversold_max),
+                allow_reversals=(
+                    config.symbol not in settings.TRADING_FIXED_SYMBOLS
+                    if allow_reversals is None else allow_reversals
+                ),
+            )
     bias_4h_state = None
     if bias_candles:
         bias_indicators = calculate_indicators(bias_candles, period=adx_period)
         bias_4h_state = detect_trend_state(bias_indicators, float(config.adx_min), oi_values)
-    signal = score_signal(
-        signal_indicators,
-        trend_state,
-        metrics["open_interest_change_percent"],
-        metrics["funding_rate"],
-        metrics["top_ratio_direction"],
-        config.enable_long,
-        config.enable_short,
-        int(config.entry_score_threshold),
-        config.pullback_entry_enabled,
-        float(config.max_entry_distance_atr),
-        oi_values,
-        extended_move_lookback_candles=config.extended_move_lookback_candles,
-        extended_move_min_pct=float(config.extended_move_min_pct) / 100,
-        macro_extension_max_pct=float(config.macro_extension_max_pct) / 100,
-        long_window_move_lookback_candles=config.long_window_move_lookback_candles,
-        long_window_move_min_pct=float(config.long_window_move_min_pct) / 100,
-        short_extended_move_lookback_candles=config.short_extended_move_lookback_candles,
-        short_extended_move_fresh_extreme_buffer_pct=(
-            float(config.short_extended_move_fresh_extreme_buffer_pct) / 100
-        ),
-        short_entry_score_threshold=config.short_entry_score_threshold,
-        short_funding_meaningful_threshold=float(config.short_funding_meaningful_threshold),
-        short_rsi_oversold_max=float(config.short_rsi_oversold_max),
-    )
     trend_reasons = explain_trend_state(
         signal_indicators,
         float(config.adx_min),
@@ -259,11 +285,11 @@ def evaluate_market_conditions(
         signal_indicators,
         config,
     )
-    higher_trend_reasons = explain_trend_state(
-        trend_indicators,
-        float(config.adx_min),
-        oi_values,
-        higher_trend_state,
+    if trend_indicators is None:
+        tags = [tag for tag in tags if not tag.startswith(("higher:", "alignment:"))]
+    higher_trend_reasons = (
+        explain_trend_state(trend_indicators, adx_min, oi_values, higher_trend_state)
+        if trend_indicators is not None else []
     )
     execution = build_execution_profile(
         config,
@@ -314,15 +340,15 @@ def collect_market_snapshot(config: TradingBotConfig) -> MarketEvaluation:
     # time of the slowest single branch, which is most of the wall-clock cost
     # of building a snapshot.
     with ThreadPoolExecutor(max_workers=4) as pool:
-        signal_future = pool.submit(client.fetch_klines, config.symbol, config.timeframe_signal, 300)
-        trend_future = pool.submit(client.fetch_klines, config.symbol, config.timeframe_trend, 200)
+        signal_future = pool.submit(client.trading_klines, config.symbol, config.timeframe_signal, 300)
+        trend_future = pool.submit(client.trading_klines, config.symbol, config.timeframe_trend, 200)
         # Fetch one extra candle beyond the calculate_indicators() minimum of 100
         # (see indicator_service.calculate_indicators) — when
         # use_closed_candle_confirmation is on, _closed_candles() below drops the
         # still-forming last candle, which would otherwise leave exactly 99 and
         # raise "At least 100 candles are required" on every cycle.
         bias_future = (
-            pool.submit(client.fetch_klines, config.symbol, "4h", 101) if needs_bias else None
+            pool.submit(client.trading_klines, config.symbol, "4h", 101) if needs_bias else None
         )
         metrics_future = pool.submit(client.market_metrics, config.symbol, config.timeframe_signal)
 
@@ -331,11 +357,25 @@ def collect_market_snapshot(config: TradingBotConfig) -> MarketEvaluation:
         bias_candles = bias_future.result() if bias_future else None
         metrics = metrics_future.result()
 
-    if bias_candles is not None and config.use_closed_candle_confirmation:
+    if metrics.get("source") == "mock" or metrics["price"] <= 0:
+        raise MarketDataUnavailable(f"{config.symbol} Binance market metrics are unavailable.")
+    use_closed_candles = config.use_closed_candle_confirmation or config.symbol in settings.TRADING_FIXED_SYMBOLS
+    if bias_candles is not None and use_closed_candles:
         bias_candles = _closed_candles(bias_candles)
-    if config.use_closed_candle_confirmation:
+    if use_closed_candles:
         signal_candles = _closed_candles(signal_candles)
         trend_candles = _closed_candles(trend_candles)
+    for interval, candles in (
+        (config.timeframe_signal, signal_candles),
+        (config.timeframe_trend, trend_candles),
+        ("4h", bias_candles),
+    ):
+        if candles is None:
+            continue
+        unit_ms = 3_600_000 if interval.endswith("h") else 60_000
+        max_age_ms = int(interval[:-1]) * unit_ms + 25_000
+        if len(candles) < 100 or int(time.time() * 1000) - candles[-1]["close_timestamp"] > max_age_ms:
+            raise MarketDataUnavailable(f"{config.symbol} {interval} Binance candles are missing or stale.")
     signal_indicators, signal, decision_reasons, trend_state, higher_trend_state, tags, context = evaluate_market_conditions(
         config,
         signal_candles,

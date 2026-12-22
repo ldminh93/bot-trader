@@ -59,6 +59,8 @@ def sync_master_close_to_followers(master_config: TradingBotConfig, master_trade
         symbol=master_config.symbol,
         status=Trade.Status.OPEN,
     ).select_related("user")
+    if settings.TRADING_FIXED_SYMBOLS and master_trade.is_paper:
+        follower_trades = follower_trades.filter(is_paper=True, side=master_trade.side).exclude(open_reason="Manual entry")
 
     def _close_one(follower_config, follower_trade):
         try:
@@ -302,7 +304,11 @@ def _open_follower_trade(
     setup_tags: list,
     replay_payload: dict,
 ) -> None:
-    use_live = bool(follower_config.live_mode_requested and settings.ENABLE_LIVE_TRADING)
+    use_live = bool(
+        follower_config.live_mode_requested
+        and settings.ENABLE_LIVE_TRADING
+        and not settings.TRADING_FIXED_SYMBOLS
+    )
     account_balance = float(follower_config.paper_balance)
     live_service = None
     if use_live:

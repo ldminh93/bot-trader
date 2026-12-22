@@ -17,6 +17,8 @@ from django.conf import settings
 from redis import Redis
 from redis.exceptions import LockError, RedisError
 
+from .market_feed_service import MarketDataUnavailable, latest_mark_quote
+
 logger = logging.getLogger(__name__)
 
 # Exchange-wide trading rules (tick/step size, min notional) change on the
@@ -259,16 +261,23 @@ class BinanceService:
             )
         return response.json()
 
-    def fetch_klines(self, symbol: str, interval: str, limit: int = 150) -> list[dict]:
+    def fetch_klines(
+        self, symbol: str, interval: str, limit: int = 150, *,
+        require_real: bool = False, start_time: int | None = None, end_time: int | None = None,
+    ) -> list[dict]:
         cache_key = f"binance:klines:{symbol.upper()}:{interval}:{limit}"
+        params = {"symbol": symbol.upper(), "interval": interval, "limit": limit}
+        if start_time is not None:
+            params["startTime"] = start_time
+            cache_key += f":{start_time}"
+        if end_time is not None:
+            params["endTime"] = end_time
+            cache_key += f":end:{end_time}"
 
         def fetch() -> list[dict] | None:
             try:
-                rows = self._get(
-                    "/fapi/v1/klines",
-                    {"symbol": symbol.upper(), "interval": interval, "limit": limit},
-                )
-            except (httpx.HTTPError, ValueError, KeyError):
+                rows = self._get("/fapi/v1/klines", params)
+            except (BinanceAPIError, httpx.HTTPError, ValueError, KeyError):
                 return None
             return [
                 {
@@ -284,7 +293,10 @@ class BinanceService:
                 for row in rows
             ]
 
-        candles = _with_singleflight_cache(cache_key, _KLINES_CACHE_TTL_SECONDS, fetch)
+        ttl = 3600 if end_time is not None else _KLINES_CACHE_TTL_SECONDS
+        candles = _with_singleflight_cache(cache_key, ttl, fetch)
+        if require_real and not candles:
+            raise MarketDataUnavailable(f"{symbol} {interval} Binance candles are unavailable.")
         return candles if candles is not None else self._mock_klines(symbol, interval, limit)
 
     def fetch_klines_range(
@@ -331,8 +343,25 @@ class BinanceService:
             return None
         return candles
 
+    def trading_klines(self, symbol: str, interval: str, limit: int) -> list[dict]:
+        if symbol not in settings.TRADING_FIXED_SYMBOLS:
+            return self.fetch_klines(symbol, interval, limit, require_real=True)
+        unit_ms = 3_600_000 if interval.endswith("h") else 60_000
+        interval_ms = int(interval[:-1]) * unit_ms
+        last_close = int(time.time() * 1000) // interval_ms * interval_ms - 1
+        candles = self.fetch_klines(symbol, interval, limit, require_real=True, end_time=last_close)
+        if candles[-1]["close_timestamp"] != last_close:
+            # A request right on the boundary can arrive before Binance has
+            # published the just-closed candle. Retry on the next cycle.
+            _redis_client.delete(f"binance:klines:{symbol.upper()}:{interval}:{limit}:end:{last_close}")
+            raise MarketDataUnavailable(f"{symbol} {interval} closed candle is not available yet.")
+        return candles
+
     def market_metrics(self, symbol: str, period: str = "15m") -> dict:
+        use_stream = symbol in settings.TRADING_FIXED_SYMBOLS
         cache_key = f"binance:metrics:{symbol}:{period}"
+        if use_stream:
+            cache_key += ":statistics"
         statistics_period = {
             "1m": "5m",
             "3m": "5m",
@@ -340,31 +369,31 @@ class BinanceService:
         }.get(period, period)
 
         def fetch() -> dict | None:
-            try:
-                premium = self._get("/fapi/v1/premiumIndex", {"symbol": symbol})
-            except (httpx.HTTPError, ValueError, KeyError):
-                return None
-
-            mock = self._mock_metrics(symbol)
+            premium = None
+            if not use_stream:
+                try:
+                    premium = self._get("/fapi/v1/premiumIndex", {"symbol": symbol})
+                except (BinanceAPIError, httpx.HTTPError, ValueError, KeyError):
+                    return None
 
             # The four calls below are independent reads (no shared state, no
             # ordering requirement) — fetching them concurrently instead of one
             # after another turns ~4 sequential round-trips into the time of the
             # slowest single one, which is most of this method's latency.
-            def fetch_open_interest() -> float:
+            def fetch_open_interest() -> float | None:
                 try:
                     oi = self._get("/fapi/v1/openInterest", {"symbol": symbol})
                     return float(oi["openInterest"])
-                except (httpx.HTTPError, ValueError, KeyError):
-                    return mock["open_interest"]
+                except (BinanceAPIError, httpx.HTTPError, ValueError, KeyError):
+                    return None
 
             def fetch_oi_history() -> list | None:
                 try:
                     return self._get(
                         "/futures/data/openInterestHist",
-                        {"symbol": symbol, "period": statistics_period, "limit": 2},
+                        {"symbol": symbol, "period": statistics_period, "limit": 5},
                     )
-                except (httpx.HTTPError, ValueError, KeyError):
+                except (BinanceAPIError, httpx.HTTPError, ValueError, KeyError):
                     return None
 
             def fetch_account_ratio() -> float:
@@ -374,7 +403,7 @@ class BinanceService:
                         {"symbol": symbol, "period": statistics_period, "limit": 2},
                     )
                     return float(accounts[-1]["longShortRatio"])
-                except (httpx.HTTPError, ValueError, KeyError, IndexError):
+                except (BinanceAPIError, httpx.HTTPError, ValueError, KeyError, IndexError):
                     return 1.0
 
             def fetch_position_ratio() -> tuple[float, float]:
@@ -386,7 +415,7 @@ class BinanceService:
                     ratio = float(positions[-1]["longShortRatio"])
                     direction = ratio - float(positions[-2]["longShortRatio"])
                     return ratio, direction
-                except (httpx.HTTPError, ValueError, KeyError, IndexError):
+                except (BinanceAPIError, httpx.HTTPError, ValueError, KeyError, IndexError):
                     return 1.0, 0.0
 
             with ThreadPoolExecutor(max_workers=4) as pool:
@@ -401,18 +430,30 @@ class BinanceService:
 
             try:
                 previous_oi = float(oi_history[-2]["sumOpenInterest"])
-                oi_change = ((latest_oi - previous_oi) / previous_oi * 100) if previous_oi else 0
+                if latest_oi is None:
+                    latest_oi = float(oi_history[-1]["sumOpenInterest"])
+                if not (previous_oi > 0 and latest_oi > 0):
+                    raise ValueError("Invalid open interest")
+                oi_change = (latest_oi - previous_oi) / previous_oi * 100
                 oi_change_available = True
             except (TypeError, ValueError, KeyError, IndexError):
                 oi_change = 0.0
                 oi_change_available = False
 
+            oi_samples = [
+                _finite_float(row.get("sumOpenInterest")) for row in (oi_history or [])
+                if isinstance(row, dict)
+            ]
+
             return {
-                "price": _finite_float(premium["markPrice"]),
-                "funding_rate": _finite_float(premium["lastFundingRate"]),
+                **({
+                    "price": _finite_float(premium["markPrice"]),
+                    "funding_rate": _finite_float(premium["lastFundingRate"]),
+                } if premium is not None else {}),
                 "open_interest": _finite_float(latest_oi),
                 "open_interest_change_percent": _finite_float(oi_change),
                 "open_interest_change_available": oi_change_available,
+                "open_interest_history": [oi for oi in oi_samples if oi > 0],
                 "statistics_period": statistics_period,
                 "top_trader_account_ratio": _finite_float(account_ratio),
                 "top_trader_position_ratio": _finite_float(position_ratio),
@@ -420,23 +461,68 @@ class BinanceService:
                 "source": "binance",
             }
 
-        result = _with_singleflight_cache(cache_key, _METRICS_CACHE_TTL_SECONDS, fetch)
+        result = _with_singleflight_cache(cache_key, 60 if use_stream else _METRICS_CACHE_TTL_SECONDS, fetch)
+        if use_stream:
+            quote = latest_mark_quote(symbol)
+            if quote is None:
+                raise MarketDataUnavailable(f"{symbol} Binance mark price stream is missing or stale.")
+            return {**result, **quote}
         return result if result is not None else self._mock_metrics(symbol)
 
-    def open_interest_history(self, symbol: str, period: str, limit: int = 200) -> list[dict]:
+    def open_interest_history(
+        self, symbol: str, period: str, limit: int = 200, *, end_time: int | None = None,
+    ) -> list[dict]:
+        return self._historical_statistic(
+            "/futures/data/openInterestHist", symbol, period, limit, end_time,
+            "sumOpenInterest", "open_interest",
+        )
+
+    def funding_history(self, symbol: str, start_time: int, end_time: int) -> list[dict]:
+        rows = []
+        cache_key = f"binance:funding:{symbol}:{start_time}:{end_time}"
+        while start_time <= end_time:
+            params = {"symbol": symbol, "startTime": start_time, "endTime": end_time, "limit": 200}
+            try:
+                page = _with_singleflight_cache(
+                    f"{cache_key}:{start_time}", 300,
+                    lambda: self._get("/fapi/v1/fundingRate", params),
+                )
+                rows.extend(page)
+                if len(page) < 200:
+                    break
+                start_time = int(page[-1]["fundingTime"]) + 1
+            except (BinanceAPIError, httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+                raise MarketDataUnavailable(f"{symbol} Binance funding history is unavailable.") from exc
+        return rows
+
+    def top_position_ratio_history(self, symbol: str, period: str, limit: int, end_time: int) -> list[dict]:
+        return self._historical_statistic(
+            "/futures/data/topLongShortPositionRatio", symbol, period, limit, end_time,
+            "longShortRatio", "ratio",
+        )
+
+    def _historical_statistic(self, path, symbol, period, limit, end_time, field, name):
+        rows = {}
+        remaining = limit
         try:
-            rows = self._get(
-                "/futures/data/openInterestHist",
-                {"symbol": symbol.upper(), "period": period, "limit": limit},
-            )
+            while remaining > 0:
+                count = min(remaining, 500)
+                params = {"symbol": symbol.upper(), "period": period, "limit": count}
+                if end_time is not None:
+                    params["endTime"] = end_time
+                cache_key = f"binance:statistics:{path}:{symbol}:{period}:{count}:{end_time}"
+                page = _with_singleflight_cache(cache_key, 300, lambda: self._get(path, params))
+                timestamps = [int(row["timestamp"]) for row in page]
+                rows.update((timestamp, float(row[field])) for timestamp, row in zip(timestamps, page))
+                if len(page) < count:
+                    break
+                remaining -= len(page)
+                end_time = min(timestamps) - 1
             return [
-                {
-                    "timestamp": int(row["timestamp"]),
-                    "open_interest": float(row["sumOpenInterest"]),
-                }
-                for row in rows
+                {"timestamp": timestamp, name: value}
+                for timestamp, value in sorted(rows.items())
             ]
-        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        except (BinanceAPIError, httpx.HTTPError, ValueError, KeyError, TypeError):
             return []
 
     def mark_price(self, symbol: str) -> Decimal:

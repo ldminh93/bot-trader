@@ -68,6 +68,8 @@ def _cvd_rising_persistently(candles: list) -> bool:
 
 def _oi_series_for_early_exit(metrics: dict) -> list[float]:
     """Reconstruct a minimal 2-point OI series from the current snapshot + its % change."""
+    if metrics.get("open_interest_history"):
+        return metrics["open_interest_history"]
     current = float(metrics.get("open_interest", 0) or 0)
     if metrics.get("open_interest_change_available") and current > 0:
         change = float(metrics["open_interest_change_percent"]) / 100
@@ -83,7 +85,7 @@ def evaluate_early_exit(
     short_score: int,
 ) -> EarlyExitDecision:
     client = BinanceService()
-    candles = client.fetch_klines(trade.symbol, "15m", limit=150)
+    candles = client.trading_klines(trade.symbol, "15m", limit=150)
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     closed_candles = [
         candle
@@ -115,6 +117,13 @@ def evaluate_early_exit(
     adx_period = int(config.adx_period) if hasattr(config, "adx_period") else 14
     indicators = calculate_indicators(closed_candles, period=adx_period)
     metrics = client.market_metrics(trade.symbol, "15m")
+    if metrics.get("source") == "mock":
+        return EarlyExitDecision(False, [])
+    unrealized = float(getattr(trade, "unrealized_pnl", 0) or 0)
+    return evaluate_early_exit_conditions(trade, config, indicators, metrics, long_score, short_score, unrealized)
+
+
+def evaluate_early_exit_conditions(trade, config, indicators, metrics, long_score, short_score, unrealized):
     recent = indicators.candles[-4:]
     recent_deltas = [float(candle["delta"]) for candle in recent[-3:]]
     price_decreasing = float(recent[-1]["close"]) < float(recent[-2]["close"])
@@ -128,7 +137,6 @@ def evaluate_early_exit(
     )
     conditions: list[str] = []
 
-    unrealized = float(getattr(trade, "unrealized_pnl", 0) or 0)
     entry = float(getattr(trade, "entry_price", 0) or 0)
     qty = float(getattr(trade, "quantity", 0) or 0)
     lev = int(getattr(trade, "leverage", 1) or 1)
@@ -187,7 +195,7 @@ def evaluate_early_exit(
     # Profit guard: if the trade is currently in profit, require one extra condition
     # to avoid closing winners on short-term noise
     effective_min = min_conditions
-    if float(getattr(trade, "unrealized_pnl", 0) or 0) > 0:
+    if unrealized > 0:
         effective_min += 1
 
     return EarlyExitDecision(

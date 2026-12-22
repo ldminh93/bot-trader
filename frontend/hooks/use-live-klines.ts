@@ -73,7 +73,7 @@ export function useLiveKlines(
     let stopped = false;
 
     function connect() {
-      const url = `wss://fstream.binance.com/ws/${activeSymbol.toLowerCase()}@kline_${activeInterval}`;
+      const url = `wss://fstream.binance.com/market/ws/${activeSymbol.toLowerCase()}@kline_${activeInterval}`;
       socket = new WebSocket(url);
       socket.onopen = () => {
         if (stopped) return;

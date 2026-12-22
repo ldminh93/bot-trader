@@ -10,7 +10,7 @@ import { api } from "@/lib/api";
 
 export function AuthForm({ mode }: { mode: "login" | "register" }) {
   const router = useRouter();
-  const [email, setEmail] = useState("");
+  const [identifier, setIdentifier] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -21,9 +21,10 @@ export function AuthForm({ mode }: { mode: "login" | "register" }) {
     setLoading(true);
     try {
       if (mode === "register") {
-        await api.register(email, password);
+        await api.register(identifier.trim().toLowerCase(), password);
       }
-      await api.login(email, password);
+      const username = mode === "register" ? identifier.trim().toLowerCase() : identifier.trim();
+      await api.login(username, password);
       router.push("/dashboard");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Authentication failed");
@@ -57,15 +58,17 @@ export function AuthForm({ mode }: { mode: "login" | "register" }) {
           </p>
           <div className="mt-6 grid gap-5">
             <label className="grid gap-2 text-sm font-semibold">
-              Email
+              {isLogin ? "Username" : "Email"}
               <input
-                type="email"
-                autoComplete="email"
+                type={isLogin ? "text" : "email"}
+                autoComplete={isLogin ? "username" : "email"}
+                autoCapitalize="none"
+                spellCheck={false}
                 required
-                value={email}
-                onChange={(event) => setEmail(event.target.value)}
+                value={identifier}
+                onChange={(event) => setIdentifier(event.target.value)}
                 className="h-11 rounded-[var(--radius)] border border-[var(--line-strong)] bg-[var(--background)] px-3 font-normal outline-none focus:border-[var(--accent)] focus:ring-1 focus:ring-[var(--accent)]"
-                placeholder="trader@example.com"
+                placeholder={isLogin ? "Username or sign-up email" : "trader@example.com"}
               />
             </label>
             <label className="grid gap-2 text-sm font-semibold">
@@ -73,12 +76,12 @@ export function AuthForm({ mode }: { mode: "login" | "register" }) {
               <input
                 type="password"
                 autoComplete={isLogin ? "current-password" : "new-password"}
-                minLength={8}
+                minLength={isLogin ? undefined : 8}
                 required
                 value={password}
                 onChange={(event) => setPassword(event.target.value)}
                 className="h-11 rounded-[var(--radius)] border border-[var(--line-strong)] bg-[var(--background)] px-3 font-normal outline-none focus:border-[var(--accent)] focus:ring-1 focus:ring-[var(--accent)]"
-                placeholder="At least 8 characters"
+                placeholder={isLogin ? undefined : "At least 8 characters"}
               />
             </label>
           </div>

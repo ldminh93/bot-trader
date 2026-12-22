@@ -32,7 +32,7 @@ def _evaluation(config, signal):
 @pytest.fixture
 def config(db):
     user = get_user_model().objects.create_user("admin@example.com", password="pw", is_staff=True)
-    return TradingBotConfig.objects.create(user=user, symbol="BTCUSDT", entry_score_threshold=55)
+    return TradingBotConfig.objects.create(user=user, symbol="BTCUSDT", entry_score_threshold=55, is_running=True)
 
 
 def _run(config, signal):

@@ -3,6 +3,7 @@ export interface BotConfig {
   symbol: string;
   timeframe_signal: string;
   timeframe_trend: string;
+  strategy_mode: "classic" | "breakout_1h" | "donchian_4h";
   leverage: number;
   margin_type: "isolated" | "cross";
   risk_per_trade_percent: string;
@@ -370,13 +371,23 @@ export interface BacktestTrade {
   setup_tags: string[];
 }
 
+export type BacktestStrategy =
+  | "configured" | "trend" | "with_reversals" | "ma25_reclaim"
+  | "balanced" | "flexible_pullback" | "long_15m" | "two_candle_long" | "two_candle_trend_long"
+  | "two_candle_short" | "two_candle_trend_short" | "flex_1h_limit" | "breakout_1h" | "donchian_4h";
+
 export interface BacktestResult {
   summary: {
     trades: number;
     win_rate: number;
     realized_pnl: number;
     total_profit: number;
+    profit_factor: number | null;
+    max_closed_trade_drawdown_percent: number;
   };
+  assumptions: { symbol: string; start_ms: number; end_ms: number; execution_interval: string };
+  by_year?: { year: string; trades: number; wins: number; pnl: number }[];
+  top_entry_blocks: { reason: string; candles: number }[];
   trades: BacktestTrade[];
 }
 
