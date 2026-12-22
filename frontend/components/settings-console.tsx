@@ -393,7 +393,7 @@ export function SettingsConsole() {
         ?? null
       ));
       setApiSecret("");
-      setMessage("Credential encrypted and stored. Test the connection, then enable live mode for the coin you want to trade.");
+      setMessage("Credential encrypted and stored. Test the connection, then enable live trading for the account and save settings.");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Unable to save credential");
     }
@@ -654,10 +654,17 @@ export function SettingsConsole() {
               <Field label="Strategy">
                 <select className={inputClass} value={config.strategy_mode ?? "classic"} onChange={(event) => setConfig({ ...config, strategy_mode: event.target.value as BotConfig["strategy_mode"] })}>
                   <option value="classic">Classic MA signal</option>
-                  <option value="breakout_1h">Breakout 1h · 4h trend · 30% at 1R</option>
+                  <option value="breakout_1h">Breakout A | 48h | 2 x 5m | Lock 0.30%</option>
                   <option value="donchian_4h">Donchian 4h trend</option>
                 </select>
               </Field>
+              {config.strategy_mode === "breakout_1h" && (
+                <p className="sm:col-span-2 text-xs leading-5 text-[var(--muted)]">
+                  A uses 1h signals, a 4h trend and two 5m closes beyond the 48h channel.
+                  The initial stop is 20% wider. The bot moves it once to protect 0.30% before costs
+                  and holds the full position until the stop or a 72h channel exit.
+                </p>
+              )}
               <Field label="Signal timeframe">
                 <select className={inputClass} value={config.timeframe_signal} onChange={(event) => setConfig({ ...config, timeframe_signal: event.target.value })}>
                   <option value="1m">1 minute</option>
@@ -1177,11 +1184,11 @@ export function SettingsConsole() {
                 <Toggle
                   label="Live trading for all scanner coins"
                   checked={config.live_mode_requested}
-                  disabled={!config.live_trading_available}
+                  disabled={!config.live_trading_available && !config.live_mode_requested}
                   onChange={(value) => setConfig({ ...config, live_mode_requested: value })}
                 />
                 <p className="mt-2 text-xs leading-5 text-[var(--muted)]">
-                  This account-wide switch applies to every scanner coin. {config.live_trading_message}
+                  Applies to new entries across the account after saving. Existing positions keep their original mode. {config.live_trading_message}
                 </p>
               </div>
               <div className="sm:col-span-2">

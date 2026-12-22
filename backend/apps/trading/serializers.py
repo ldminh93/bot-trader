@@ -52,16 +52,17 @@ class TradingBotConfigSerializer(serializers.ModelSerializer):
 
         if not settings.ENABLE_LIVE_TRADING:
             return False, "Live trading is disabled by the server."
+        venue = "Binance Testnet" if settings.BINANCE_TESTNET else "Binance Mainnet (real funds)"
         credential = getattr(obj.user, "binance_credential", None)
         if not credential or not credential.is_active:
-            return False, "Store an active Binance API credential."
+            return False, f"Store an active API credential for {venue}."
         try:
             decrypt_secret(credential.api_secret_encrypted)
         except ValueError:
             return False, "Re-save the Binance API key and secret, then test the connection."
         if obj.live_mode_requested:
-            return True, "Live mode is enabled for this symbol."
-        return True, "Binance credential is ready. Enable live mode and save this configuration."
+            return True, f"Live mode enabled on {venue}."
+        return True, f"API credential stored for {venue}. Test the connection before enabling live mode."
 
     def get_live_trading_available(self, obj) -> bool:
         return self._live_trading_status(obj)[0]

@@ -536,7 +536,11 @@ export function DashboardConsole() {
                         )} USDT`}
                       />
                       <Metric label="Stop loss" value={formatPrice(openPosition.stop_loss)} />
-                      <Metric label="TP1 / TP2" value={`${formatPrice(openPosition.take_profit_1)} / ${formatPrice(openPosition.take_profit_2)}`} />
+                      {openPosition.setup_tags?.includes("strategy:breakout_1h_A") ? (
+                        <Metric label="Lock trigger" value={formatPrice(openPosition.take_profit_1)} />
+                      ) : (
+                        <Metric label="TP1 / TP2" value={`${formatPrice(openPosition.take_profit_1)} / ${formatPrice(openPosition.take_profit_2)}`} />
+                      )}
                       <Metric label="Unrealized PnL" value={`${formatNumber(openPosition.unrealized_pnl)} USDT`} tone={pnlColor(openPosition.unrealized_pnl)} />
                       <Metric
                         label="Margin ROI"
@@ -761,7 +765,7 @@ export function DashboardConsole() {
                         <option value="balanced">Relaxed trend filters</option>
                         <option value="flexible_pullback">MA7 or MA25 pullback</option>
                         <option value="flex_1h_limit">MA7 or MA25 pullback · 1h · limit entry</option>
-                        <option value="breakout_1h">Breakout 1h · 4h trend · 30% at 1R</option>
+                        <option value="breakout_1h">Breakout A | 48h | 2 x 5m | Lock 0.30%</option>
                         <option value="donchian_4h">Donchian 4h trend · 55/27 · 2 ATR stop</option>
                         <option value="long_15m" disabled={config?.timeframe_signal !== "15m"}>Standard LONG · 15m</option>
                         <option value="two_candle_long" disabled={config?.timeframe_signal !== "15m"}>Two-candle rebound LONG · 15m</option>

@@ -11,7 +11,11 @@ Paper trading is the default and works without Binance credentials. Real orders 
 3. Explicit `live_mode_requested=true` in the user bot configuration.
 4. Successful symbol precision and minimum-notional validation.
 
-Fixed-symbol mode always opens new positions in paper mode. Existing live positions still use their exchange-side protective orders and can be reconciled if their live settings and credentials remain enabled.
+For fixed symbols, automated trend strategies follow the account-wide live switch. Classic and manual fixed-symbol entries remain paper. With BINANCE_TESTNET=true signed orders go to Testnet. In Settings, store credentials for the selected environment and test the connection. Enable "Live trading for all scanner coins" and save only when ready. Turning it off stops new live entries. Keep the server gate and credentials available for management of existing live positions.
+
+### Breakout A
+
+The breakout_1h option now runs A for new entries. Prior tags retain their original exits. A uses the previous 48 hours, a 0.15 ATR20 buffer and the last two closed 5m candles of the signal hour, with the existing 4h trend and session filters. Its initial stop distance is 1.2 times the distance from the fill to the original 2.5 ATR stop. At 0.65 times the original distance (minimum move 0.35%), the bot moves the stop once to 0.30% beyond entry before costs. It keeps the full position until a stop or opposite 72h channel exit. A running worker is required to detect this trigger and move the exchange stop. An outage leaves the last accepted stop in effect. The price shown as Lock trigger is not a partial exit. At fixed notional the wider initial stop increases planned loss before costs by 20% for the same fill and signal.
 
 Keep withdrawals disabled on every API key. Start on Binance Futures testnet and validate the strategy with paper data before considering live mode.
 

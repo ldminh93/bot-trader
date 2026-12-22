@@ -1,0 +1,33 @@
+AVAXUSDT REST hours 1 residual 1
+BCHUSDT REST hours 1 residual 1
+BNBUSDT REST hours 1 residual 1
+DOTUSDT REST hours 1 residual 1
+LTCUSDT REST hours 1 residual 1
+TRXUSDT REST hours 1 residual 1
+XRPUSDT REST hours 1 residual 1
+early checked
+AVAXUSDT REST hours 2 residual 2
+BCHUSDT REST hours 2 residual 2
+BNBUSDT REST hours 3 residual 3
+BTCUSDT REST hours 4 residual 2
+DOGEUSDT REST hours 2 residual 2
+DOTUSDT REST hours 3 residual 2
+ETHUSDT REST hours 2 residual 2
+LINKUSDT REST hours 3 residual 2
+LTCUSDT REST hours 2 residual 2
+SOLUSDT REST hours 2 residual 2
+TRXUSDT REST hours 2 residual 2
+XRPUSDT REST hours 2 residual 2
+train checked
+AVAXUSDT REST hours 3 residual 0
+BCHUSDT REST hours 2 residual 0
+BNBUSDT REST hours 1 residual 0
+BTCUSDT REST hours 1 residual 0
+DOGEUSDT REST hours 2 residual 0
+DOTUSDT REST hours 1 residual 0
+ETHUSDT REST hours 3 residual 0
+LINKUSDT REST hours 1 residual 0
+LTCUSDT REST hours 1 residual 0
+SOLUSDT REST hours 1 residual 0
+TRXUSDT REST hours 1 residual 0
+test checked

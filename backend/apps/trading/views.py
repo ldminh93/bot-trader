@@ -260,6 +260,10 @@ class BotConfigView(APIView):
                 {"detail": "Live trading is disabled by the server environment."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if serializer.validated_data.get("live_mode_requested") and not config.live_mode_requested:
+            if not serializer.get_live_trading_available(config):
+                return Response({"detail": serializer.get_live_trading_message(config)},
+                                status=status.HTTP_400_BAD_REQUEST)
         saved_config = serializer.save()
         # ACCOUNT_WIDE_FIELDS are account-wide: changing any of them for one coin
         # is meant to apply to every scanner coin. But the settings UI always PUTs
@@ -1347,7 +1351,7 @@ class SystemStatusView(APIView):
             {
                 "status": "ok",
                 "paper_trading": True,
-                "live_trading_enabled": settings.ENABLE_LIVE_TRADING and not settings.TRADING_FIXED_SYMBOLS,
+                "live_trading_enabled": settings.ENABLE_LIVE_TRADING,
                 "binance_testnet": settings.BINANCE_TESTNET,
             }
         )

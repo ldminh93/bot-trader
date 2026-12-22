@@ -291,10 +291,15 @@ def test_live_mode_is_shared_across_coin_configs(settings):
         "live-mode@example.com",
         password="secure-pass",
     )
-    btc = TradingBotConfig.objects.create(user=user, symbol="BTCUSDT")
-    eth = TradingBotConfig.objects.create(user=user, symbol="ETHUSDT")
+    from apps.trading.models import UserBinanceCredential
+    from apps.trading.services.credential_service import encrypt_secret
+    btc = TradingBotConfig.objects.create(user=user, symbol="BTCUSDT", strategy_mode="breakout_1h")
+    eth = TradingBotConfig.objects.create(user=user, symbol="ETHUSDT", strategy_mode="breakout_1h")
     client = APIClient()
     client.force_authenticate(user)
+    payload = {"symbol": btc.symbol, "live_mode_requested": True}
+    assert client.put("/api/bot/config", payload, format="json").status_code == 400
+    UserBinanceCredential.objects.create(user=user, api_key="fake", api_secret_encrypted=encrypt_secret("fake"))
 
     response = client.put(
         "/api/bot/config",

@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apps.trading.services import trend_strategy_service as trend
 
 CACHE = Path(gettempdir()) / "trend-cache"
-BASE = trend.SPECS["breakout_1h"]
+BASE = trend.LEGACY_BREAKOUT  # freeze the comparison baseline across strategy upgrades
 SYMBOLS = sorted(x + "USDT" for x in "BTC ETH SOL XRP BNB DOGE TRX DOT AVAX BCH LTC LINK".split())
 H = trend.HOUR_MS
 START, END = 1672531200000, 1797897600000

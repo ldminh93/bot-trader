@@ -307,7 +307,7 @@ class LiveTradingService:
         trade.save()
         return trade
 
-    def _move_stop_loss(self, trade: Trade) -> None:
+    def _move_stop_loss(self, trade: Trade) -> Decimal:
         """Cancel and re-place only the resting stop-loss order.
 
         _apply_profit_steps only ever tightens trade.stop_loss — it never
@@ -332,6 +332,12 @@ class LiveTradingService:
             _safe_stop_price(trade.side, normalized_sl, mark_price, tick) / tick
         ).to_integral_value(rounding=ROUND_DOWN) * tick
 
+        if "strategy:breakout_1h_A" in (getattr(trade, "setup_tags", None) or []):
+            # Never cancel the resting stop if a stale mark or tick size
+            # would turn the requested lock into a loss.
+            if (normalized_sl <= trade.entry_price if trade.side == "LONG" else normalized_sl >= trade.entry_price):
+                raise ValueError("Cannot place a profit lock at the current mark price")
+
         # Filter by closePosition rather than an order-type field: Binance's
         # exact field name/casing for this newer Algo Order endpoint has
         # proven unreliable to pin down from docs (two earlier attempts at
@@ -354,6 +360,8 @@ class LiveTradingService:
             f"bot-sl-{nonce}",
             close_position=True,
         )
+
+        return normalized_sl
 
     def _resize_protective_orders(self, trade: Trade, tp3_trailing_percent: float = 0) -> None:
         """Cancel all protective orders and re-place them sized for trade.quantity.

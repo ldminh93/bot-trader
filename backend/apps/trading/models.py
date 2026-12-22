@@ -220,14 +220,14 @@ class TradingBotConfig(models.Model):
     )
     class StrategyMode(models.TextChoices):
         CLASSIC = "classic", "Classic MA signal (15m)"
-        BREAKOUT_1H = "breakout_1h", "Breakout 1h with 4h trend, 30% at 1R"
+        BREAKOUT_1H = "breakout_1h", "Breakout A (48h, 2x5m, lock 0.30%)"
         DONCHIAN_4H = "donchian_4h", "Donchian 4h trend following"
 
     strategy_mode = models.CharField(
         max_length=20,
         choices=StrategyMode.choices,
         default=StrategyMode.CLASSIC,
-        help_text="Paper-only channel-breakout modes; see services/trend_strategy_service.py.",
+        help_text="Channel-breakout modes; see services/trend_strategy_service.py.",
     )
     live_mode_requested = models.BooleanField(
         default=False,

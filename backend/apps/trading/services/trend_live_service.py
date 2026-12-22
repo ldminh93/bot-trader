@@ -1,11 +1,12 @@
 """Live (Binance) execution for the channel-breakout trend modes.
 
-The paper path in tasks.py checks the stop and the one-time partial take
+Breakout A keeps a full-position stop on the exchange and moves it once
+when the running bot observes the trigger. Older modes use a partial take
 profit in software. A live trade instead keeps both on the exchange, so they
 still fire while the bot is down:
 
 - a STOP_MARKET closePosition order at the trade's stop;
-- for modes with a partial (breakout_1h), a TAKE_PROFIT_MARKET order for
+- for legacy modes with a partial, a TAKE_PROFIT_MARKET order for
   ``partial_fraction`` of the quantity at take_profit_1.
 
 Each bot cycle reconciles the trade with the exchange position: a smaller
@@ -29,6 +30,7 @@ from .live_trading_service import (
     _safe_stop_price,
     _safe_take_profit_price,
 )
+from .trend_strategy_service import locked_stop, protection_levels, target_hit
 from .paper_trading_service import TAKER_FEE_RATE, PaperTradingService
 
 
@@ -59,10 +61,12 @@ def _floor(value: Decimal, step: Decimal) -> Decimal:
     return (value / step).to_integral_value(rounding=ROUND_DOWN) * step
 
 
-def open_live_trend_trade(service: LiveTradingService, side: str, price: float, plan, spec, reason: str) -> Trade:
+def open_live_trend_trade(service: LiveTradingService, side: str, price: float, plan, spec, reason: str, *, reference_stop=None) -> Trade:
     config = service.config
     client = service.client
     symbol = config.symbol
+    if spec.arm_r and reference_stop is None:
+        raise ValueError("A reference stop is required for Breakout A")
     existing = client.position_amount(symbol)
     if existing > 0:
         raise ExistingExchangePosition(f"{symbol} already has an open Binance position ({existing}).")
@@ -79,6 +83,11 @@ def open_live_trend_trade(service: LiveTradingService, side: str, price: float, 
     stop = Decimal(str(plan.stop_loss))
     take_profit_1 = Decimal(str(plan.take_profit_1))
     try:
+        if spec.arm_r:
+            actual_stop, trigger = protection_levels(spec, side, float(executed_price), reference_stop)
+            if actual_stop <= 0:
+                raise ValueError("Invalid stop after fill")
+            stop, take_profit_1 = Decimal(str(actual_stop)), Decimal(str(trigger))
         place_stop(service, side, stop)
         if spec.partial_r:
             partial_quantity = _floor(executed_quantity * Decimal(str(spec.partial_fraction)), rules.step_size)
@@ -164,10 +173,31 @@ def reconcile_live_trend_trade(service: LiveTradingService, trade: Trade, mark: 
     exchange_quantity = client.position_amount(symbol)
     if exchange_quantity <= 0:
         client.cancel_all_algo_orders(symbol)
-        PaperTradingService.close_trade(trade, price, "Breakeven stop" if trade.tp1_hit else "Stop loss")
+        reason = "Profit lock" if trade.profit_lock_moved else "Breakeven stop" if trade.tp1_hit else "Stop loss"
+        PaperTradingService.close_trade(trade, price, reason)
         _apply_exchange_fills(service, trade)
         return "closed"
     result = None
+    if spec.arm_r and not trade.profit_lock_moved and target_hit(trade.side, mark, float(trade.take_profit_1)):
+        previous = trade.stop_loss
+        trade.stop_loss = locked_stop(spec, trade.side, trade.entry_price)
+        try:
+            placed = service._move_stop_loss(trade)
+        except Exception:
+            # Cancel/replace may fail after cancellation. Restore protection if missing.
+            trade.stop_loss = previous
+            orders = client.get_open_algo_orders(symbol)
+            if not any(str(o.get("closePosition")).lower() == "true" for o in orders):
+                try:
+                    place_stop(service, trade.side, previous)
+                except Exception:
+                    close_live_trend_trade(service, trade, price, "Stop restoration failed")
+                    return "closed"
+            raise
+        trade.stop_loss = placed if placed is not None else trade.stop_loss
+        trade.profit_lock_moved = True
+        trade.save(update_fields=["profit_lock_moved", "stop_loss"])
+        result = "locked"
     if spec.partial_r and not trade.tp1_hit and exchange_quantity < trade.remaining_quantity:
         closed_quantity = trade.remaining_quantity - exchange_quantity
         direction = Decimal("1") if trade.side == Trade.Side.LONG else Decimal("-1")

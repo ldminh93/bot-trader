@@ -9,6 +9,10 @@ from apps.trading.models import Trade, TradingBotConfig
 from apps.trading.services.trend_strategy_service import (
     DONCHIAN_INTERVAL_MS,
     DONCHIAN_TAG,
+    LEGACY_BREAKOUT,
+    PREVIOUS_BREAKOUT,
+    strategy_plan,
+    confirms_breakout,
     donchian_plan,
     donchian_state,
     simulate_donchian,
@@ -89,7 +93,7 @@ def test_replay_stop_is_fixed_and_fills_at_stop():
 
 def _redis():
     store = {}
-    fake = SimpleNamespace(get=lambda k: store.get(k), set=lambda k, v, **kw: store.__setitem__(k, v) or True)
+    fake = SimpleNamespace(eval=lambda script, num, key, token: store.pop(key, None), get=lambda k: store.get(k), set=lambda k, v, **kw: store.__setitem__(k, v) or True)
     return fake, store
 
 
@@ -137,7 +141,8 @@ def test_paper_entry_on_fresh_breakout_once_per_candle():
 
 
 @pytest.mark.django_db
-def test_no_entry_for_stale_candle_or_classic_mode():
+def test_no_entry_for_stale_candle_or_classic_mode(settings):
+    settings.ENABLE_LIVE_TRADING = False
     user = get_user_model().objects.create_user("dc-skip")
     candles = flat_then(102)
     config = TradingBotConfig.objects.create(user=user, symbol="BTCUSDT", is_running=True, strategy_mode="donchian_4h")
@@ -147,6 +152,7 @@ def test_no_entry_for_stale_candle_or_classic_mode():
     assert not Trade.objects.filter(user=user).exists()
     # Live requested while the server keeps live trading off: paper, like classic.
     config.strategy_mode, config.live_mode_requested = "donchian_4h", True
+    config.save()
     _run(config, candles)
     assert Trade.objects.get(user=user).is_paper
 
@@ -278,6 +284,21 @@ def test_4h_trend_filter_gates_1h_breakouts():
     assert state.initial_stop("LONG") == pytest.approx(102 - 2.5 * state.atr)
 
 
+@pytest.mark.parametrize("side,level,sign", [("LONG", 101, 1), ("SHORT", 99, -1)])
+def test_breakout_buffer_and_exact_five_minute_closes(side, level, sign):
+    state = dataclasses.replace(donchian_state(flat_then(102, count=120), SPEC_1H),
+                                atr=2, close=level + sign * 0.30)
+    assert entry_side(state, SPEC_1H, side) == side
+    assert entry_side(dataclasses.replace(state, close=level + sign * 0.29), SPEC_1H, side) is None
+    end = state.close_timestamp
+    closes = {end: state.close, end + 300_000: state.close}
+    assert confirms_breakout(state, side, SPEC_1H, closes) is None
+    closes[end - 300_000] = level
+    assert confirms_breakout(state, side, SPEC_1H, closes) is False
+    closes[end - 300_000] = level + sign * 0.01
+    assert confirms_breakout(state, side, SPEC_1H, closes) is True
+
+
 def test_plan_puts_first_target_at_one_r():
     plan = trend_plan("SHORT", 100, 102, 10_000, 1, 10, partial_r=1.0)
     assert plan.take_profit_1 == pytest.approx(98) and plan.take_profit_2 == pytest.approx(10)
@@ -296,22 +317,29 @@ def test_replay_takes_partial_then_breakeven_stop_is_a_small_win():
     up = 102 + risk * 1.1
     bars += _hour_bars([(102.2, up, 102.1, up - 0.1), (up - 0.1, up, 101.5, 101.6), (101.6, 101.7, 101.5, 101.6)], 102)
     biases = ["LONG"] * len(bars)
-    trades = simulate_trend(SPEC_1H, bars, bars, [], start_ms=0, balance=10_000, risk_percent=1, leverage=10,
+    five = [bar(i*12+k, b["high"], b["low"], b["close"], open_=b["open"], span=300_000)
+            for i,b in enumerate(bars) for k in range(12)]
+    trades = simulate_trend(dataclasses.replace(PREVIOUS_BREAKOUT, skip_weekend=False, skip_utc_hours=()), bars, five, [], start_ms=0, balance=10_000, risk_percent=1, leverage=10,
                             cost_bps=0, biases=biases)
     t = trades[0]
     assert t["entry_price"] == 102 and t["partial_taken"] and t["close_reason"] == "Breakeven stop"
-    assert t["realized_pnl"] == pytest.approx(0.3 * 100 - t["fees"], rel=1e-3)
+    assert t["realized_pnl"] == pytest.approx(0.25 * 100 - t["fees"], rel=1e-3)
+    current = simulate_trend(SPEC_1H, bars, five, [], start_ms=0, balance=10_000, risk_percent=1,
+                             leverage=10, cost_bps=0, biases=biases)[0]
+    assert current["profit_lock_moved"] and not current["partial_taken"]
+    assert current["close_reason"] == "Profit lock"
 
 
 @pytest.mark.django_db
-def test_paper_partial_moves_stop_to_entry_then_closes_at_breakeven(settings):
+@pytest.mark.parametrize("spec,remaining", [(PREVIOUS_BREAKOUT, Decimal("7.5")), (LEGACY_BREAKOUT, Decimal("7"))])
+def test_paper_partial_moves_stop_to_entry_then_closes_at_breakeven(settings, spec, remaining):
     settings.TRADING_FIXED_SYMBOLS = ("BTCUSDT",)
     user = get_user_model().objects.create_user("bo-partial")
     TradingBotConfig.objects.create(user=user, symbol="BTCUSDT", strategy_mode="breakout_1h")
     trade = Trade.objects.create(
         user=user, symbol="BTCUSDT", side="LONG", entry_price=100, quantity=10, remaining_quantity=10,
         stop_loss=95, initial_stop_loss=95, take_profit_1=105, take_profit_2=1000, take_profit_3=1000,
-        is_paper=True, setup_tags=[SPEC_1H.tag],
+        is_paper=True, setup_tags=[spec.tag],
     )
     opened = int(trade.opened_at.timestamp() * 1000)
     common = (
@@ -327,7 +355,7 @@ def test_paper_partial_moves_stop_to_entry_then_closes_at_breakeven(settings):
         with patch("apps.trading.tasks.latest_mark_quote", return_value={"event_ms": opened + 1000, "price": 105.5}):
             update_streamed_paper_positions()
         trade.refresh_from_db()
-        assert trade.tp1_hit and trade.stop_loss == 100 and trade.remaining_quantity == 7
+        assert trade.tp1_hit and trade.stop_loss == 100 and trade.remaining_quantity == remaining
         assert trade.status == Trade.Status.OPEN
         with patch("apps.trading.tasks.latest_mark_quote", return_value={"event_ms": opened + 2000, "price": 99.9}):
             update_streamed_paper_positions()
@@ -336,7 +364,7 @@ def test_paper_partial_moves_stop_to_entry_then_closes_at_breakeven(settings):
             p.stop()
     trade.refresh_from_db()
     assert trade.status == Trade.Status.CLOSED and trade.close_reason == "Breakeven stop"
-    assert trade.realized_pnl > 0  # +1.65 on the partial beats the fees
+    assert trade.realized_pnl > 0
 
 
 @pytest.mark.django_db
@@ -348,11 +376,15 @@ def test_breakout_1h_entry_requires_4h_trend():
     end = hours[-1]["close_timestamp"]
     flat_4h = [bar(i, 101, 99, 100) for i in range(260)]
     up_4h = _trend_4h("LONG")
-    for candles_4h, expected in ((flat_4h, 0), (up_4h, 1)):
+    five = [bar(k, 102, 101, 102, span=300_000) for k in (1438, 1439, 1440)]
+    for candles_4h, confirmation, expected in (
+        (flat_4h, five, 0), (up_4h, five[1:], 0),
+        (up_4h, [dict(five[0], close=101), *five[1:]], 0), (up_4h, five, 1)
+    ):
         # align the 4h history so it ends with the 1h signal candle
         shift = end - candles_4h[-1]["close_timestamp"]
         aligned = [dict(c, timestamp=c["timestamp"] + shift, close_timestamp=c["close_timestamp"] + shift) for c in candles_4h]
-        client = SimpleNamespace(trading_klines=lambda s, interval, limit, a=aligned: a if interval == "4h" else hours)
+        client = SimpleNamespace(trading_klines=lambda s, interval, limit, a=aligned: {"4h": a, "1h": hours, "5m": confirmation}[interval])
         with (
             patch.dict("apps.trading.tasks.TREND_SPECS", {"breakout_1h": SPEC_1H}),
             patch("apps.trading.tasks.BinanceService", return_value=client),
@@ -365,11 +397,11 @@ def test_breakout_1h_entry_requires_4h_trend():
         assert Trade.objects.filter(user=user).count() == expected
     trade = Trade.objects.get(user=user)
     assert trade.setup_tags == [SPEC_1H.tag]
-    assert trade.take_profit_1 == pytest.approx(trade.entry_price + (trade.entry_price - trade.stop_loss), rel=Decimal("1e-6"))
+    assert trade.take_profit_1 == pytest.approx(trade.entry_price + (trade.entry_price - trade.stop_loss) * Decimal("0.65") / Decimal("1.2"), rel=Decimal("1e-6"))
 
 
 def test_quiet_market_breakouts_are_skipped():
-    loud = [bar(i, 102, 98, 100) for i in range(300)] + [bar(300, 103, 99, 102.5)]
+    loud = [bar(i, 102, 98, 100) for i in range(300)] + [bar(300, 103, 99, 102.7)]
     quiet = [bar(i, 102, 98, 100) for i in range(200)] + [bar(200 + i, 100.2, 99.8, 100) for i in range(100)]
     quiet.append(bar(300, 102.6, 100, 102.5))
     loud_state, quiet_state = donchian_state(loud, SPEC_1H), donchian_state(quiet, SPEC_1H)
@@ -531,11 +563,11 @@ def test_live_breakout_1h_places_partial_take_profit(settings):
     with patch("apps.trading.tasks.executable_entry_price", side_effect=lambda s, side, p: p), patch(
         "apps.trading.tasks.broadcast_user_update"
     ):
-        _with_live(client, lambda: _open_trend_trade(config, SPEC_1H, "LONG", trade_state, 102.2))
+        _with_live(client, lambda: _open_trend_trade(config, PREVIOUS_BREAKOUT, "LONG", trade_state, 102.2))
     trade = Trade.objects.get(user=config.user)
     stop, partial = client.algo
     assert stop[0] == "STOP_MARKET" and stop[4] is True
-    assert partial[0] == "TAKE_PROFIT_MARKET" and partial[3] == Decimal("0.293")  # 30% of 0.978
+    assert partial[0] == "TAKE_PROFIT_MARKET" and partial[3] == Decimal("0.244")  # 25% of 0.978, rounded down
     assert float(partial[2]) == pytest.approx(float(trade.take_profit_1), abs=0.1)
 
 
@@ -547,7 +579,7 @@ def test_live_trade_reconciles_partial_then_exchange_stop(settings):
     trade = Trade.objects.create(
         user=config.user, symbol="BTCUSDT", side="LONG", entry_price=100, quantity=1, remaining_quantity=1,
         stop_loss=95, initial_stop_loss=95, take_profit_1=105, take_profit_2=1000, take_profit_3=1000,
-        open_reason="x", setup_tags=[LIVE_SPEC_1H.tag], is_paper=False, leverage=10,
+        open_reason="x", setup_tags=[PREVIOUS_BREAKOUT.tag], is_paper=False, leverage=10,
     )
     client = FakeLiveClient(position=Decimal("0.7"))
     from apps.trading.tasks import _manage_trend_trade
@@ -577,3 +609,77 @@ def test_live_management_never_flips_the_callers_live_switch(settings):
     with patch.object(trend_live_service, "LiveTradingService", side_effect=lambda cred, cfg: cfg):
         managed = trend_live_service.management_service(config)
     assert managed.live_mode_requested is True and config.live_mode_requested is False
+
+
+@pytest.mark.parametrize("side,sign", [("LONG", 1), ("SHORT", -1)])
+@pytest.mark.django_db
+def test_a_paper_stop_and_trigger_leave_quantity_untouched(side, sign):
+    from apps.trading.tasks import _manage_trend_trade
+    from apps.trading.services.paper_trading_service import PaperTradingService
+    user = get_user_model().objects.create_user("paper-a")
+    config = TradingBotConfig.objects.create(user=user, symbol="BTCUSDT", strategy_mode="breakout_1h")
+    plan = strategy_plan(SPEC_1H, side, 100, 100-sign*2.5, 10000, .5, 10, 10)
+    assert SPEC_1H.entry_channel == 48 and SPEC_1H.exit_channel == 72
+    assert plan.stop_loss == 100-sign*3 and plan.take_profit_1 == pytest.approx(100+sign*1.625)
+    tight = strategy_plan(SPEC_1H, side, 100, 100-sign*.1, 10000, .5, 10, 10)
+    assert tight.take_profit_1 == pytest.approx(100+sign*.35)
+    t = PaperTradingService.open_trade(user, config, side, 100, plan, "test", [SPEC_1H.tag], 10)
+    with patch("apps.trading.tasks.broadcast_user_update"):
+        _manage_trend_trade(config, t, 100+sign*1.60)
+        assert not t.profit_lock_moved
+        _manage_trend_trade(config, t, plan.take_profit_1)
+        t.refresh_from_db()
+        assert t.profit_lock_moved and not t.tp1_hit and t.remaining_quantity == t.quantity
+        assert t.stop_loss == Decimal("100")+sign*Decimal("0.30")
+
+
+@pytest.mark.django_db
+def test_a_live_uses_actual_fill_and_moves_stop_once(settings):
+    from apps.trading.tasks import _open_trend_trade, _manage_trend_trade
+    config = _live_config("live-a", settings)
+    config.strategy_mode = "breakout_1h"
+    config.save()
+    settings.TRADING_FIXED_SYMBOLS = ("BTCUSDT",)
+    state = SimpleNamespace(initial_stop=lambda side: 97.3, entry_high=101, entry_low=90, close=102, atr=2)
+    client = FakeLiveClient()
+    with patch("apps.trading.tasks.executable_entry_price", return_value=102.2), patch("apps.trading.tasks.broadcast_user_update"):
+        _with_live(client, lambda: _open_trend_trade(config, SPEC_1H, "LONG", state, 102.2))
+        trade = Trade.objects.get(user=config.user)
+        assert not trade.is_paper and len(client.algo) == 1 and client.algo[0][0] == "STOP_MARKET"
+        assert trade.stop_loss == Decimal("96.3") and trade.take_profit_1 == Decimal("105.55")
+        config.live_mode_requested = False
+        service = _with_live(client, lambda: [_manage_trend_trade(config,trade,106) for _ in range(2)])
+        trade.refresh_from_db()
+        assert service.moved_stops == [Decimal("102.6069")]
+        assert trade.profit_lock_moved and trade.remaining_quantity == trade.quantity
+
+
+@pytest.mark.django_db
+def test_a_failed_live_stop_replacement_restores_initial_stop(settings):
+    from apps.trading.services.trend_live_service import reconcile_live_trend_trade
+    config = _live_config("live-a-restore", settings)
+    client = FakeLiveClient(position=Decimal("1"))
+    client.get_open_algo_orders = lambda symbol: []
+    service = FakeLiveService(config, client)
+    trade = Trade.objects.create(user=config.user, symbol=config.symbol, side="LONG", entry_price=100,
+                                 quantity=1, remaining_quantity=1, stop_loss=97, initial_stop_loss=97,
+                                 take_profit_1=102, take_profit_2=1000, take_profit_3=1000,
+                                 setup_tags=[SPEC_1H.tag], is_paper=False)
+    trade.refresh_from_db()
+    with patch.object(service, "_move_stop_loss", side_effect=RuntimeError("order rejected")), pytest.raises(RuntimeError):
+        reconcile_live_trend_trade(service, trade, 103, SPEC_1H)
+    trade.refresh_from_db()
+    assert not trade.profit_lock_moved and trade.stop_loss == 97
+    assert len(client.algo) == 1 and client.algo[0][2] == Decimal("97")
+
+
+@pytest.mark.django_db
+def test_busy_account_entry_retries_without_consuming_bar():
+    config = TradingBotConfig.objects.create(user=get_user_model().objects.create_user("busy-entry"),
+                                            symbol="BTCUSDT", strategy_mode="donchian_4h", is_running=True)
+    redis, store = _redis()
+    redis.set = lambda *args, **kwargs: False
+    _run(config, flat_then(102), fake_redis=redis)
+    assert not store and not Trade.objects.filter(user=config.user).exists()
+    _run(config, flat_then(102))
+    assert Trade.objects.filter(user=config.user).count() == 1

@@ -3,13 +3,14 @@
 Both modes act on closed candles only, risk a fixed % of the paper balance
 from an ATR stop and exit when a close breaks the opposite, shorter channel.
 
-breakout_1h (1h signals, win rate ~50%)
-  LONG when a closed 1h candle closes above the highest high of the previous
-  96 candles and the last closed 4h candle shows an uptrend (close > EMA50 >
+breakout_1h (1h signals, 5m confirmation)
+  LONG when a closed 1h candle closes at least 0.15 ATR20 above the highest high of the previous
+  48 candles, both final 5m closes clear that high and the last closed 4h candle shows an uptrend (close > EMA50 >
   EMA200); SHORT mirrored. Skipped when ATR20 is below 0.85 x its 200-candle
-  mean (quiet market), on Saturday/Sunday UTC and between 00:00 and 07:59 UTC. Stop 2.5 x ATR20 from the signal close. 30% of the
-  position is closed at +1R and the stop then moves to entry; the rest exits
-  on a close beyond the opposite 72-candle channel.
+  mean (quiet market), on Saturday/Sunday UTC and between 00:00 and 07:59 UTC.
+  A uses 1.2 times the distance from fill to the original 2.5 ATR stop.
+  At 0.65 of that original distance (minimum 0.35%), protect 0.30%
+  without taking a partial. Exit on the opposite 72-hour channel.
 
 donchian_4h (4h signals, win rate ~25-33%)
   55-candle breakout, 27-candle exit channel, fixed 2 x ATR20 stop, no take
@@ -21,7 +22,7 @@ bps + 2 bps slippage per side and funding: parameters chosen on BTC/ETH
 Trades carry the mode's tag, so the 1s price task only applies these rules.
 """
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 
 HOUR_MS = 3_600_000
@@ -54,6 +55,11 @@ class TrendSpec:
     # Sunday UTC, or in one of these UTC hours: thin-liquidity false breakouts.
     skip_weekend: bool = False
     skip_utc_hours: tuple[int, ...] = ()
+    buffer_atr: float = 0.0
+    confirm_5m: int = 0
+    stop_multiplier: float = 1.0
+    arm_r: float = 0.0
+    lock_pct: float = 0.0
 
     @property
     def kline_limit(self) -> int:
@@ -64,16 +70,27 @@ DONCHIAN_MODE = "donchian_4h"
 BREAKOUT_1H_MODE = "breakout_1h"
 SPECS = {
     BREAKOUT_1H_MODE: TrendSpec(
-        BREAKOUT_1H_MODE, "strategy:breakout_1h", "Breakout 1h (4h trend, 30% at 1R)",
-        "1h", HOUR_MS, 96, 72, 2.5, True, 1.0, 0.3, 15 * 60_000, min_atr_ratio=0.85,
-        skip_weekend=True, skip_utc_hours=tuple(range(0, 8)),
+        BREAKOUT_1H_MODE, "strategy:breakout_1h_A", "Breakout A (48h, 2x5m, lock 0.30%)",
+        "1h", HOUR_MS, 48, 72, 2.5, True, None, 0.0, 15 * 60_000, min_atr_ratio=0.85,
+        skip_weekend=True, skip_utc_hours=tuple(range(0, 8)), buffer_atr=0.15, confirm_5m=2,
+        stop_multiplier=1.2, arm_r=0.65, lock_pct=0.30,
     ),
     DONCHIAN_MODE: TrendSpec(
         DONCHIAN_MODE, "strategy:donchian_4h", "Donchian 4h",
         "4h", 4 * HOUR_MS, 55, 27, 2.0, False, None, 0.0, HOUR_MS,
     ),
 }
-TREND_TAGS = {spec.tag for spec in SPECS.values()}
+# A position retains its original exit sizing through upgrades.
+PREVIOUS_BREAKOUT = replace(
+    SPECS[BREAKOUT_1H_MODE], tag="strategy:breakout_1h_v2", label="Breakout 1h (25% at 1R)",
+    entry_channel=96, partial_r=1.0, partial_fraction=0.25, stop_multiplier=1, arm_r=0, lock_pct=0,
+)
+LEGACY_BREAKOUT = replace(
+    PREVIOUS_BREAKOUT, tag="strategy:breakout_1h", label="Breakout 1h (legacy, 30% at 1R)",
+    partial_fraction=0.30, buffer_atr=0, confirm_5m=0,
+)
+FIVE_MIN_MS = 300_000
+TREND_TAGS = {spec.tag for spec in SPECS.values()} | {LEGACY_BREAKOUT.tag, PREVIOUS_BREAKOUT.tag}
 # Backwards-compatible names for the Donchian 4h mode.
 DONCHIAN_TAG = SPECS[DONCHIAN_MODE].tag
 DONCHIAN_INTERVAL_MS = SPECS[DONCHIAN_MODE].interval_ms
@@ -81,6 +98,10 @@ DONCHIAN_INTERVAL_MS = SPECS[DONCHIAN_MODE].interval_ms
 
 def spec_for_trade(trade) -> TrendSpec | None:
     tags = set(trade.setup_tags or [])
+    if PREVIOUS_BREAKOUT.tag in tags:
+        return PREVIOUS_BREAKOUT
+    if LEGACY_BREAKOUT.tag in tags:
+        return LEGACY_BREAKOUT
     return next((spec for spec in SPECS.values() if spec.tag in tags), None)
 
 
@@ -186,6 +207,11 @@ def trend_biases(candles_4h: list[dict], close_times: list[int]) -> list[str | N
 
 def entry_side(state: ChannelState, spec: TrendSpec = SPECS[DONCHIAN_MODE], bias: str | None = None) -> str | None:
     side = "LONG" if state.long_breakout else "SHORT" if state.short_breakout else None
+    if side and spec.buffer_atr:
+        buffer = spec.buffer_atr * state.atr
+        if ((side == "LONG" and state.close < state.entry_high + buffer)
+                or (side == "SHORT" and state.close > state.entry_low - buffer)):
+            return None
     if side and spec.trend_filter and bias != side:
         return None
     if side and spec.min_atr_ratio and state.atr_ratio < spec.min_atr_ratio:
@@ -195,6 +221,18 @@ def entry_side(state: ChannelState, spec: TrendSpec = SPECS[DONCHIAN_MODE], bias
         if (spec.skip_weekend and entry_time.tm_wday >= 5) or entry_time.tm_hour in spec.skip_utc_hours:
             return None
     return side
+
+
+def confirms_breakout(state: ChannelState, side: str, spec: TrendSpec, closes: dict[int, float]) -> bool | None:
+    """Index by exact close time, so a delayed cycle never uses the next hour.
+    Missing data is distinct from rejection and may be retried while fresh.
+    """
+    values = [closes.get(state.close_timestamp - i * FIVE_MIN_MS) for i in range(spec.confirm_5m)]
+    if any(v is None for v in values):
+        return None
+    if side == "LONG":
+        return all(v > state.entry_high for v in values)
+    return all(v < state.entry_low for v in values)
 
 
 @dataclass(frozen=True)
@@ -223,6 +261,35 @@ def trend_plan(side: str, entry_price: float, stop: float, balance: float, risk_
     far = entry_price * FAR_TARGET_MULTIPLIER if side == "LONG" else entry_price / FAR_TARGET_MULTIPLIER
     tp1 = entry_price + sign * partial_r * distance if partial_r else far
     return TrendPlan(quantity, stop, tp1, far, far, quantity * distance)
+
+
+def protection_levels(spec, side, entry, reference_stop):
+    sign = 1 if side == "LONG" else -1
+    distance = sign * (entry - reference_stop)
+    if distance <= 0:
+        raise ValueError("Entry crossed the reference stop")
+    stop = entry - sign * spec.stop_multiplier * distance
+    trigger = entry + sign * max(spec.arm_r * distance, entry * 0.0035)
+    return stop, trigger
+
+
+def locked_stop(spec, side, entry):
+    offset = Decimal(str(spec.lock_pct)) / 100
+    return entry * (1 + offset if side == "LONG" else 1 - offset)
+
+
+def strategy_plan(spec, side, entry, reference_stop, balance, risk_percent, leverage, margin):
+    if not spec.arm_r:
+        return trend_plan(side, entry, reference_stop, balance, risk_percent, leverage, spec.partial_r, margin)
+    try:
+        stop, trigger = protection_levels(spec, side, entry, reference_stop)
+    except ValueError:
+        return None
+    if stop <= 0:
+        return None
+    plan = trend_plan(side, entry, stop, balance, risk_percent, leverage, None, margin)
+    # For A the first target stores a software trigger, never a TP order.
+    return replace(plan, take_profit_1=trigger) if plan else None
 
 
 def donchian_plan(side, entry_price, stop, balance, risk_percent, leverage):
@@ -262,14 +329,16 @@ def _paged_klines(client, symbol: str, interval: str, start_ms: int, end_ms: int
     return rows
 
 
-def simulate_trend(spec: TrendSpec, bars: list[dict], bars_1h: list[dict], funding: list[tuple[int, float]], *,
+def simulate_trend(spec: TrendSpec, bars: list[dict], execution_bars: list[dict], funding: list[tuple[int, float]], *,
                    start_ms: int, balance: float, risk_percent: float, leverage: int, cost_bps: float,
                    biases: list[str | None] | None = None, position_margin: float | None = None) -> list[dict]:
     """Signals on closed `bars`, fills at the next candle's open (taker fee plus
-    `cost_bps` slippage per side), stops/partials checked on 1h candles with the
-    stop first, funding charged at the 1h close. Fixed risk on `balance`."""
+    `cost_bps` slippage per side), stops/partials checked on execution candles with the
+    stop first, funding charged at the execution bar close. Fixed risk on `balance`."""
     cost = cost_bps / 10_000
-    h1_by_open = {int(b["timestamp"]): i for i, b in enumerate(bars_1h)}
+    execution_by_open = {int(b["timestamp"]): i for i, b in enumerate(execution_bars)}
+    closes = {int(b["close_timestamp"]): float(b["close"]) for b in execution_bars
+              if int(b["close_timestamp"]) + 1 - int(b["timestamp"]) == FIVE_MIN_MS} if spec.confirm_5m else {}
     funding = sorted(funding)
     trades, pos, f_index = [], None, 0
     states = channel_states(bars, spec)
@@ -296,37 +365,37 @@ def simulate_trend(spec: TrendSpec, bars: list[dict], bars_1h: list[dict], fundi
             "closed_at_ms": ts, "close_reason": reason, "setup_tags": [spec.tag],
             "initial_risk": pos["risk"], "r_multiple": pos["pnl"] / pos["risk"] if pos["risk"] else None,
             "pnl_percent": pos["pnl"] / (pos["entry"] * pos["qty0"] / leverage) * 100,
-            "partial_taken": pos["partial_done"],
+            "partial_taken": pos["partial_done"], "profit_lock_moved": pos["locked"],
         })
         pos = None
 
     def open_(side: str, bar: dict, stop: float) -> None:
         nonlocal pos
         entry = fill(float(bar["open"]), side, True)
-        plan = trend_plan(side, entry, stop, balance, risk_percent, leverage, spec.partial_r, position_margin)
+        plan = strategy_plan(spec, side, entry, stop, balance, risk_percent, leverage, position_margin)
         if plan is None:
             return
         fee = entry * plan.quantity * TAKER_FEE
-        pos = {"side": side, "entry": entry, "qty": plan.quantity, "qty0": plan.quantity, "stop": stop,
-               "tp1": plan.take_profit_1 if spec.partial_r else None, "partial_done": False,
+        pos = {"side": side, "entry": entry, "qty": plan.quantity, "qty0": plan.quantity, "stop": plan.stop_loss,
+               "tp1": plan.take_profit_1 if spec.partial_r or spec.arm_r else None, "partial_done": False, "locked": False,
                "opened_ms": int(bar["timestamp"]), "risk": plan.risk_amount, "pnl": -fee, "fees": fee,
                "funding": 0.0, "exit": entry}
 
     for i in range(max(spec.entry_channel, spec.exit_channel), len(bars) - 1):
         state = states[i]
         next_open = int(bars[i + 1]["timestamp"])
-        j = h1_by_open.get(next_open)
+        j = execution_by_open.get(next_open)
         if j is None or state is None:
             continue
         if state.close_timestamp >= start_ms:
             if pos is not None and state.exit_signal(pos["side"]):
-                close(float(bars_1h[j]["open"]), next_open, "Channel exit")
+                close(float(execution_bars[j]["open"]), next_open, "Channel exit")
             side = entry_side(state, spec, biases[i] if biases else None)
-            if pos is None and side:
-                open_(side, bars_1h[j], state.initial_stop(side))
+            if pos is None and side and confirms_breakout(state, side, spec, closes):
+                open_(side, execution_bars[j], state.initial_stop(side))
         block_end = int(bars[i + 1]["close_timestamp"])
-        while j < len(bars_1h) and int(bars_1h[j]["timestamp"]) <= block_end and pos is not None:
-            bar = bars_1h[j]
+        while j < len(execution_bars) and int(execution_bars[j]["timestamp"]) <= block_end and pos is not None:
+            bar = execution_bars[j]
             bar_close_ms = int(bar["close_timestamp"])
             while f_index < len(funding) and funding[f_index][0] <= bar_close_ms:
                 f_time, rate = funding[f_index]
@@ -339,8 +408,11 @@ def simulate_trend(spec: TrendSpec, bars: list[dict], bars_1h: list[dict], fundi
             long = pos["side"] == "LONG"
             if (low <= pos["stop"]) if long else (high >= pos["stop"]):
                 close(min(open_px, pos["stop"]) if long else max(open_px, pos["stop"]), bar_close_ms,
-                      "Breakeven stop" if pos["partial_done"] else "Stop loss")
-            elif pos["tp1"] is not None and ((high >= pos["tp1"]) if long else (low <= pos["tp1"])):
+                      "Profit lock" if pos["locked"] else "Breakeven stop" if pos["partial_done"] else "Stop loss")
+            elif spec.arm_r and not pos["locked"] and target_hit(pos["side"], high if long else low, pos["tp1"]):
+                pos["stop"] = float(locked_stop(spec, pos["side"], Decimal(str(pos["entry"]))))
+                pos["locked"] = True
+            elif spec.partial_r and pos["tp1"] is not None and ((high >= pos["tp1"]) if long else (low <= pos["tp1"])):
                 level = max(open_px, pos["tp1"]) if long else min(open_px, pos["tp1"])
                 realize(level, pos["qty0"] * spec.partial_fraction)
                 pos["tp1"], pos["partial_done"] = None, True
@@ -372,9 +444,18 @@ def run_trend_backtest(config, mode: str, *, days: int = 365, end_time: int | No
     warm = max(spec.entry_channel, spec.exit_channel) + 120 + (ATR_MEAN_PERIOD if spec.min_atr_ratio else 0)
     bars = [b for b in _paged_klines(client, config.symbol, spec.interval, start_ms - warm * spec.interval_ms, end_ms)
             if int(b["close_timestamp"]) <= end_ms]
-    bars_1h = bars if spec.interval == "1h" else [
+    execution_bars = bars if spec.interval == "1h" else [
         b for b in _paged_klines(client, config.symbol, "1h", start_ms, end_ms) if int(b["close_timestamp"]) <= end_ms
     ]
+    if spec.confirm_5m:
+        first = start_ms
+        execution_bars = _paged_klines(client, config.symbol, "5m", first, end_ms)
+        if (len(execution_bars) != (end_ms + 1 - first) // FIVE_MIN_MS or
+                any(int(b["timestamp"]) != first + i * FIVE_MIN_MS or
+                    int(b["close_timestamp"]) != first + (i + 1) * FIVE_MIN_MS - 1
+                    for i, b in enumerate(execution_bars))):
+            from .market_feed_service import MarketDataUnavailable
+            raise MarketDataUnavailable("Incomplete 5m history for breakout replay.")
     biases = None
     if spec.trend_filter:
         bars_4h = [b for b in _paged_klines(client, config.symbol, "4h", start_ms - 400 * 4 * HOUR_MS, end_ms)
@@ -384,22 +465,24 @@ def run_trend_backtest(config, mode: str, *, days: int = 365, end_time: int | No
                for r in client.funding_history(config.symbol, start_ms, end_ms)]
     balance = float(config.paper_balance)
     trades = simulate_trend(
-        spec, bars, bars_1h, funding, start_ms=start_ms, balance=balance,
+        spec, bars, execution_bars, funding, start_ms=start_ms, balance=balance,
         risk_percent=float(config.risk_per_trade_percent), leverage=int(config.leverage),
         cost_bps=execution_cost_bps, biases=biases,
         position_margin=float(config.position_margin_usdt) if getattr(config, "position_margin_usdt", None) else None,
     )
     return {**summarize_trades(trades, balance), "assumptions": {
         "symbol": config.symbol, "start_ms": start_ms, "end_ms": end_ms, "strategy": mode,
-        "signal_timeframe": spec.interval, "execution_interval": "1h", "entry_channel": spec.entry_channel,
+        "signal_timeframe": spec.interval, "execution_interval": "5m" if spec.confirm_5m else "1h",
+        "entry_channel": spec.entry_channel, "buffer_atr": spec.buffer_atr, "confirm_5m": spec.confirm_5m,
         "exit_channel": spec.exit_channel, "stop_atr": spec.stop_atr, "trend_filter": spec.trend_filter,
+        "stop_multiplier": spec.stop_multiplier, "arm_r": spec.arm_r, "lock_pct": spec.lock_pct,
         "partial_r": spec.partial_r, "partial_fraction": spec.partial_fraction, "min_atr_ratio": spec.min_atr_ratio,
         "skip_weekend": spec.skip_weekend, "skip_utc_hours": list(spec.skip_utc_hours),
         "execution_cost_bps_per_side": execution_cost_bps, "taker_fee_bps_per_side": TAKER_FEE * 10_000,
         "stop_first_on_ambiguous_candle": True,
         "sizing": (f"fixed {config.position_margin_usdt} USDT margin x{config.leverage}"
                    if getattr(config, "position_margin_usdt", None) else "fixed risk on paper balance, no compounding"),
-        "funding_events": len(funding), "signal_candles": len(bars), "execution_candles": len(bars_1h),
+        "funding_events": len(funding), "signal_candles": len(bars), "execution_candles": len(execution_bars),
     }}
 
 
