@@ -1,6 +1,7 @@
 services:
   postgres:
     image: postgres:16-alpine
+    command: ["postgres", "-c", "max_connections=200"]
     environment:
       POSTGRES_DB: futures_bot
       POSTGRES_USER: postgres
@@ -44,7 +45,7 @@ services:
       dockerfile: Dockerfile
     # Wait until the backend has applied every migration, so the worker never
     # queries columns that a new release adds.
-    command: sh -c "until python manage.py migrate --check >/dev/null 2>&1; do echo waiting for migrations; sleep 3; done && celery -A config worker -l info"
+    command: sh -c "until python manage.py migrate --check >/dev/null 2>&1; do echo waiting for migrations; sleep 3; done && celery -A config worker -l info --concurrency=${CELERY_CONCURRENCY:-4}"
     env_file: .env
     restart: unless-stopped
     depends_on:

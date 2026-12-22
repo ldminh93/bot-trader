@@ -68,10 +68,14 @@ TEMPLATES = [
     }
 ]
 
+# Under ASGI (uvicorn workers + sync_to_async threadpools), keeping persistent
+# connections without PgBouncer exhausts Postgres max_connections. Default to 0
+# so each request/thread releases its connection cleanly.
 DATABASES = {
     "default": dj_database_url.config(
         default=f"sqlite:///{BASE_DIR / 'db.sqlite3'}",
-        conn_max_age=600,
+        conn_max_age=int(os.getenv("DB_CONN_MAX_AGE", "0")),
+        conn_health_checks=True,
     )
 }
 

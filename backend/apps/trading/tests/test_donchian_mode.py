@@ -696,11 +696,11 @@ def test_breakout_a_constant_risk_sizing_scales_and_caps_notional():
     assert median.quantity == pytest.approx(1.0)
     assert median.risk_amount == pytest.approx(3.40)
 
-    # Tight stop: 1.2% actual distance -> capped at 1.5x base notional = 150 USDT (never uncapped).
+    # Tight stop: 1.2% raw distance is floored to 2.2% min_stop_pct -> still capped at 1.5x base notional = 150 USDT.
     tight = strategy_plan(SPEC_1H, "SHORT", 100.0, 100.0 + 1.0, 1_000, 1.0, 10, 10.0)
-    assert tight.stop_loss == pytest.approx(101.2)
+    assert tight.stop_loss == pytest.approx(102.2)
     assert tight.quantity == pytest.approx(1.50)
-    assert tight.risk_amount == pytest.approx(1.80)
+    assert tight.risk_amount == pytest.approx(3.30)
 
     # Small balance cap: balance=12 x10 = 120 USDT account max overrides the 150 USDT cap.
     low_bal = strategy_plan(SPEC_1H, "LONG", 100.0, 99.0, 12.0, 1.0, 10, 10.0)
@@ -714,11 +714,11 @@ def test_one_time_funding_covered_lock_offsets_adverse_funding_only():
     from apps.trading.services.trend_strategy_service import locked_stop, trade_adverse_funding_per_unit
     from apps.trading.tasks import _manage_trend_trade
 
-    # Direct unit math: +0.05 USDT adverse funding per unit shifts LONG lock from 100.30 to 100.35, capped at +0.10%.
+    # Direct unit math: +0.05 USDT adverse funding per unit shifts LONG lock from 100.30 to 100.35, capped at +0.20%.
     assert locked_stop(SPEC_1H, "LONG", Decimal("100"), adverse_funding_per_unit=Decimal("0.05"),
                        reference_price=Decimal("102")) == Decimal("100.35")
     assert locked_stop(SPEC_1H, "LONG", Decimal("100"), adverse_funding_per_unit=Decimal("0.50"),
-                       reference_price=Decimal("102")) == Decimal("100.40")
+                       reference_price=Decimal("102")) == Decimal("100.50")
     assert locked_stop(SPEC_1H, "SHORT", Decimal("100"), adverse_funding_per_unit=Decimal("0.04"),
                        reference_price=Decimal("98")) == Decimal("99.66")
     # Guard: if mark is within 2 bps of the wanted stop, keep base 0.30% lock.
@@ -844,8 +844,9 @@ def test_breakout_a_arm_cap_limits_wide_trigger_distance_to_3_5_percent():
     _, trig_norm = protection_levels(SPEC_1H, "LONG", 100.0, 97.0)
     assert trig_norm == pytest.approx(101.95)
 
-    # Very tight stop (D = 0.2%): 0.65 * 0.2% = 0.13% -> 0.35% floor applies.
-    _, trig_tight = protection_levels(SPEC_1H, "LONG", 100.0, 99.8)
+    # Very tight stop (D = 0.2%): 1.2 * 0.2% = 0.24% -> 2.2% stop floor applies; 0.65 * 0.2% -> 0.35% arm floor applies.
+    stop_tight, trig_tight = protection_levels(SPEC_1H, "LONG", 100.0, 99.8)
+    assert stop_tight == pytest.approx(97.8)
     assert trig_tight == pytest.approx(100.35)
 
 
