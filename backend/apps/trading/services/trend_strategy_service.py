@@ -10,8 +10,9 @@ breakout_1h (1h signals, 5m confirmation)
   200-candle mean (quiet market), on Saturday/Sunday UTC and between 00:00 and 07:59 UTC.
   A uses 1.2 times the distance from fill to the original 2.5 ATR stop, sized to constant dollar risk
   (3.4% of base notional, capped at 1.5x base notional).
-  At 0.65 of that original distance (minimum 0.35%), protect 0.30% plus accrued adverse funding (up to +0.10%)
-  once without taking a partial. Exit on the opposite 72-hour channel.
+  At 0.65 of that original distance (minimum 0.35%, capped at 3.5%), protect 0.30% plus accrued adverse
+  funding (up to +0.10%) once without taking a partial. At most 4 unprotected positions may be open on
+  the same side at once. Exit on the opposite 72-hour channel.
 
 donchian_4h (4h signals, win rate ~25-33%)
   55-candle breakout, 27-candle exit channel, fixed 2 x ATR20 stop, no take
@@ -60,11 +61,13 @@ class TrendSpec:
     confirm_5m: int = 0
     stop_multiplier: float = 1.0
     arm_r: float = 0.0
+    max_arm_pct: float = 0.0
     lock_pct: float = 0.0
     btc_non_opposition: bool = False
     funding_lock_cap_pct: float = 0.0
     risk_of_notional: float = 0.0
     max_notional_multiple: float = 1.5
+    max_same_side_unprotected: int = 0
 
     @property
     def kline_limit(self) -> int:
@@ -78,9 +81,9 @@ SPECS = {
         BREAKOUT_1H_MODE, "strategy:breakout_1h_A", "Breakout A (48h, 2x5m, lock 0.30%)",
         "1h", HOUR_MS, 48, 72, 2.5, True, None, 0.0, 15 * 60_000, min_atr_ratio=0.85,
         skip_weekend=True, skip_utc_hours=tuple(range(0, 8)), buffer_atr=0.15, confirm_5m=2,
-        stop_multiplier=1.2, arm_r=0.65, lock_pct=0.30,
+        stop_multiplier=1.2, arm_r=0.65, max_arm_pct=3.5, lock_pct=0.30,
         btc_non_opposition=True, funding_lock_cap_pct=0.10,
-        risk_of_notional=0.034, max_notional_multiple=1.5,
+        risk_of_notional=0.034, max_notional_multiple=1.5, max_same_side_unprotected=4,
     ),
     DONCHIAN_MODE: TrendSpec(
         DONCHIAN_MODE, "strategy:donchian_4h", "Donchian 4h",
@@ -90,8 +93,8 @@ SPECS = {
 # A position retains its original exit sizing through upgrades.
 PREVIOUS_BREAKOUT = replace(
     SPECS[BREAKOUT_1H_MODE], tag="strategy:breakout_1h_v2", label="Breakout 1h (25% at 1R)",
-    entry_channel=96, partial_r=1.0, partial_fraction=0.25, stop_multiplier=1, arm_r=0, lock_pct=0,
-    btc_non_opposition=False, funding_lock_cap_pct=0, risk_of_notional=0,
+    entry_channel=96, partial_r=1.0, partial_fraction=0.25, stop_multiplier=1, arm_r=0, max_arm_pct=0.0, lock_pct=0,
+    btc_non_opposition=False, funding_lock_cap_pct=0, risk_of_notional=0, max_same_side_unprotected=0,
 )
 LEGACY_BREAKOUT = replace(
     PREVIOUS_BREAKOUT, tag="strategy:breakout_1h", label="Breakout 1h (legacy, 30% at 1R)",
@@ -300,7 +303,11 @@ def protection_levels(spec, side, entry, reference_stop):
     if distance <= 0:
         raise ValueError("Entry crossed the reference stop")
     stop = entry - sign * spec.stop_multiplier * distance
-    trigger = entry + sign * max(spec.arm_r * distance, entry * 0.0035)
+    arm_distance = spec.arm_r * distance
+    max_arm_pct = getattr(spec, "max_arm_pct", 0.0)
+    if max_arm_pct > 0:
+        arm_distance = min(arm_distance, entry * max_arm_pct / 100.0)
+    trigger = entry + sign * max(arm_distance, entry * 0.0035)
     return stop, trigger
 
 

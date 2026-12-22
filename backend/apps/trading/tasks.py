@@ -234,13 +234,25 @@ def _open_trend_trade(config: TradingBotConfig, spec, side: str, state, mark: fl
     if daily_loss_reached(config):
         create_log(config, BotLog.Level.WARNING, "Daily loss limit reached. New entries are blocked.")
         return
-    open_count = Trade.objects.filter(user=config.user, status=Trade.Status.OPEN).count()
+    open_trades = Trade.objects.filter(user=config.user, status=Trade.Status.OPEN)
+    open_count = open_trades.count()
     if open_count >= config.max_open_positions:
         create_log(
             config, BotLog.Level.INFO,
             f"Maximum open positions reached ({open_count}/{config.max_open_positions}).",
         )
         return
+    max_same_side = getattr(spec, "max_same_side_unprotected", 0)
+    if max_same_side > 0:
+        same_side_at_risk = open_trades.filter(
+            side=side, profit_lock_moved=False, breakeven_moved=False,
+        ).count()
+        if same_side_at_risk >= max_same_side:
+            create_log(
+                config, BotLog.Level.INFO,
+                f"Maximum unprotected {side} positions reached ({same_side_at_risk}/{max_same_side}).",
+            )
+            return
     price = float(executable_entry_price(config.symbol, side, mark))
     stop = state.initial_stop(side)
     service = None
