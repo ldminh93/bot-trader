@@ -30,7 +30,12 @@ from .live_trading_service import (
     _safe_stop_price,
     _safe_take_profit_price,
 )
-from .trend_strategy_service import locked_stop, protection_levels, target_hit
+from .trend_strategy_service import (
+    locked_stop,
+    protection_levels,
+    target_hit,
+    trade_adverse_funding_per_unit,
+)
 from .paper_trading_service import TAKER_FEE_RATE, PaperTradingService
 
 
@@ -180,7 +185,14 @@ def reconcile_live_trend_trade(service: LiveTradingService, trade: Trade, mark: 
     result = None
     if spec.arm_r and not trade.profit_lock_moved and target_hit(trade.side, mark, float(trade.take_profit_1)):
         previous = trade.stop_loss
-        trade.stop_loss = locked_stop(spec, trade.side, trade.entry_price)
+        adverse_funding = trade_adverse_funding_per_unit(client, trade)
+        trade.stop_loss = locked_stop(
+            spec,
+            trade.side,
+            trade.entry_price,
+            adverse_funding_per_unit=adverse_funding,
+            reference_price=price,
+        )
         try:
             placed = service._move_stop_loss(trade)
         except Exception:

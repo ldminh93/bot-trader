@@ -683,3 +683,148 @@ def test_busy_account_entry_retries_without_consuming_bar():
     assert not store and not Trade.objects.filter(user=config.user).exists()
     _run(config, flat_then(102))
     assert Trade.objects.filter(user=config.user).count() == 1
+
+
+def test_breakout_a_constant_risk_sizing_scales_and_caps_notional():
+    # Base notional = 10 USDT margin x 10 leverage = 100 USDT -> 3.40 USDT stop risk, 150 USDT notional cap.
+    # Wide stop: ref_stop 91.6667 -> 1.2x stop at 90.0 (10% distance) -> notional scales down to 34 USDT.
+    wide = strategy_plan(SPEC_1H, "LONG", 100.0, 100.0 - 10.0 / 1.2, 1_000, 1.0, 10, 10.0)
+    assert wide.stop_loss == pytest.approx(90.0)
+    assert wide.quantity == pytest.approx(0.34)
+    assert wide.risk_amount == pytest.approx(3.40)
+
+    # Median stop: 3.4% actual distance -> exact 100 USDT notional.
+    median = strategy_plan(SPEC_1H, "LONG", 100.0, 100.0 - 3.4 / 1.2, 1_000, 1.0, 10, 10.0)
+    assert median.quantity == pytest.approx(1.0)
+    assert median.risk_amount == pytest.approx(3.40)
+
+    # Tight stop: 1.2% actual distance -> capped at 1.5x base notional = 150 USDT (never uncapped).
+    tight = strategy_plan(SPEC_1H, "SHORT", 100.0, 100.0 + 1.0, 1_000, 1.0, 10, 10.0)
+    assert tight.stop_loss == pytest.approx(101.2)
+    assert tight.quantity == pytest.approx(1.50)
+    assert tight.risk_amount == pytest.approx(1.80)
+
+    # Small balance cap: balance=12 x10 = 120 USDT account max overrides the 150 USDT cap.
+    low_bal = strategy_plan(SPEC_1H, "LONG", 100.0, 99.0, 12.0, 1.0, 10, 10.0)
+    assert low_bal.quantity == pytest.approx(1.20)
+
+
+@pytest.mark.django_db
+def test_one_time_funding_covered_lock_offsets_adverse_funding_only():
+    from datetime import timedelta
+    from django.utils import timezone
+    from apps.trading.services.trend_strategy_service import locked_stop, trade_adverse_funding_per_unit
+    from apps.trading.tasks import _manage_trend_trade
+
+    # Direct unit math: +0.05 USDT adverse funding per unit shifts LONG lock from 100.30 to 100.35, capped at +0.10%.
+    assert locked_stop(SPEC_1H, "LONG", Decimal("100"), adverse_funding_per_unit=Decimal("0.05"),
+                       reference_price=Decimal("102")) == Decimal("100.35")
+    assert locked_stop(SPEC_1H, "LONG", Decimal("100"), adverse_funding_per_unit=Decimal("0.50"),
+                       reference_price=Decimal("102")) == Decimal("100.40")
+    assert locked_stop(SPEC_1H, "SHORT", Decimal("100"), adverse_funding_per_unit=Decimal("0.04"),
+                       reference_price=Decimal("98")) == Decimal("99.66")
+    # Guard: if mark is within 2 bps of the wanted stop, keep base 0.30% lock.
+    assert locked_stop(SPEC_1H, "LONG", Decimal("100"), adverse_funding_per_unit=Decimal("0.08"),
+                       reference_price=Decimal("100.39")) == Decimal("100.30")
+
+    user = get_user_model().objects.create_user("fund-lock")
+    config = TradingBotConfig.objects.create(user=user, symbol="ETHUSDT", strategy_mode="breakout_1h")
+    trade = Trade.objects.create(
+        user=user, symbol="ETHUSDT", side="LONG", entry_price=Decimal("100"),
+        quantity=Decimal("1"), remaining_quantity=Decimal("1"),
+        stop_loss=Decimal("97"), initial_stop_loss=Decimal("97"),
+        take_profit_1=Decimal("101.625"), take_profit_2=Decimal("1000"), take_profit_3=Decimal("1000"),
+        is_paper=True, setup_tags=[SPEC_1H.tag],
+    )
+    # Backdate across a UTC hour boundary so post-entry funding settlement is eligible.
+    past = timezone.now() - timedelta(hours=9)
+    Trade.objects.filter(pk=trade.pk).update(opened_at=past)
+    trade.refresh_from_db()
+    settle_ms = (int(past.timestamp() * 1000) // H1 + 1) * H1
+    fake_client = SimpleNamespace(
+        funding_history=lambda sym, s_ms, e_ms: [
+            {"fundingTime": settle_ms, "fundingRate": "0.0006", "markPrice": "100.0"},
+        ]
+    )
+    assert trade_adverse_funding_per_unit(fake_client, trade) == Decimal("0.06")
+    with patch("apps.trading.tasks.BinanceService", return_value=fake_client), patch(
+        "apps.trading.tasks.broadcast_user_update"
+    ):
+        _manage_trend_trade(config, trade, 102.0)
+    trade.refresh_from_db()
+    assert trade.profit_lock_moved and trade.stop_loss == Decimal("100.36")
+
+
+@pytest.mark.django_db
+def test_btc_4h_non_opposition_blocks_opposing_altcoin_but_allows_neutral_btc():
+    user = get_user_model().objects.create_user("btc-filter")
+    config = TradingBotConfig.objects.create(user=user, symbol="ETHUSDT", is_running=True, strategy_mode="breakout_1h")
+    hours = [dict(c, timestamp=i * H1, close_timestamp=(i + 1) * H1 - 1) for i, c in enumerate(flat_then(102, count=120))]
+    end = hours[-1]["close_timestamp"]
+    five = [bar(k, 102, 101, 102, span=300_000) for k in (1438, 1439, 1440)]
+
+    def align_4h(candles_4h):
+        shift = end - candles_4h[-1]["close_timestamp"]
+        return [dict(c, timestamp=c["timestamp"] + shift, close_timestamp=c["close_timestamp"] + shift) for c in candles_4h]
+
+    eth_up = align_4h(_trend_4h("LONG"))
+    btc_down = align_4h(_trend_4h("SHORT"))
+    btc_flat = align_4h([bar(i, 101, 99, 100) for i in range(260)])
+
+    for btc_candles, expected_count in ((btc_down, 0), (btc_flat, 1)):
+        client = SimpleNamespace(
+            trading_klines=lambda sym, interval, limit, b=btc_candles: (
+                b if (sym == "BTCUSDT" and interval == "4h")
+                else {"4h": eth_up, "1h": hours, "5m": five}[interval]
+            )
+        )
+        with (
+            patch.dict("apps.trading.tasks.TREND_SPECS", {"breakout_1h": SPEC_1H}),
+            patch("apps.trading.tasks.BinanceService", return_value=client),
+            patch("apps.trading.tasks._trend_mark", return_value=102.1),
+            patch("apps.trading.tasks.executable_entry_price", side_effect=lambda s, side, p: p),
+            patch("apps.trading.tasks.redis_client", _redis()[0]),
+            patch("apps.trading.tasks.broadcast_user_update"),
+        ):
+            process_trend_config(config, now_ms=end + 60_000)
+        assert Trade.objects.filter(user=user).count() == expected_count
+
+
+@pytest.mark.django_db
+def test_streamed_1s_loop_arms_live_breakout_a_without_polling_rest_before_trigger(settings):
+    settings.TRADING_FIXED_SYMBOLS = ("BTCUSDT",)
+    config = _live_config("live-1s-arm", settings)
+    config.strategy_mode = "breakout_1h"
+    config.save()
+    trade = Trade.objects.create(
+        user=config.user, symbol="BTCUSDT", side="LONG", entry_price=Decimal("100"),
+        quantity=Decimal("1"), remaining_quantity=Decimal("1"),
+        stop_loss=Decimal("97"), initial_stop_loss=Decimal("97"),
+        take_profit_1=Decimal("102"), take_profit_2=Decimal("1000"), take_profit_3=Decimal("1000"),
+        is_paper=False, setup_tags=[SPEC_1H.tag], leverage=10,
+    )
+    opened = int(trade.opened_at.timestamp() * 1000)
+    fake_redis, store = _redis()
+    client = FakeLiveClient(position=Decimal("1"))
+
+    with patch("apps.trading.tasks.redis_client", fake_redis), patch("apps.trading.tasks.broadcast_user_update"):
+        # Below trigger: 1s loop must NOT instantiate live service or hit Binance REST.
+        with patch("apps.trading.services.trend_live_service.management_service") as mgmt, patch(
+            "apps.trading.tasks.latest_mark_quote", return_value={"event_ms": opened + 1000, "price": 101.5}
+        ):
+            update_streamed_paper_positions()
+            assert not mgmt.called
+
+        # At trigger: 1s loop moves exchange stop immediately and marks profit_lock_moved=True.
+        with patch("apps.trading.tasks.latest_mark_quote", return_value={"event_ms": opened + 2000, "price": 102.2}):
+            service = _with_live(client, update_streamed_paper_positions)
+        trade.refresh_from_db()
+        assert trade.profit_lock_moved and trade.stop_loss == Decimal("100.30")
+        assert service.moved_stops == [Decimal("100.30")]
+
+        # Subsequent 1s ticks after lock: skipped at query level, zero REST calls.
+        with patch("apps.trading.services.trend_live_service.management_service") as mgmt2, patch(
+            "apps.trading.tasks.latest_mark_quote", return_value={"event_ms": opened + 3000, "price": 103.0}
+        ):
+            update_streamed_paper_positions()
+            assert not mgmt2.called

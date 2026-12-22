@@ -44,12 +44,14 @@ from .services.trend_strategy_service import (
     SPECS as TREND_SPECS,
     TREND_KLINE_LIMIT,
     TREND_TAGS,
+    btc_opposes,
     channel_states,
     entry_side as trend_entry_side,
     confirms_breakout,
     spec_for_trade,
     stop_hit as trend_stop_hit,
     target_hit as trend_target_hit,
+    trade_adverse_funding_per_unit,
     trend_biases,
     strategy_plan,
     locked_stop,
@@ -875,7 +877,18 @@ def _manage_trend_trade(config: TradingBotConfig, trade: Trade, mark: float) -> 
         _close_trend_trade(config, trade, mark, reason)
         return True
     if spec.arm_r and not trade.profit_lock_moved and trend_target_hit(trade.side, mark, float(trade.take_profit_1)):
-        trade.stop_loss = locked_stop(spec, trade.side, trade.entry_price)
+        adverse_funding = (
+            trade_adverse_funding_per_unit(BinanceService(), trade)
+            if getattr(spec, "funding_lock_cap_pct", 0)
+            else Decimal("0")
+        )
+        trade.stop_loss = locked_stop(
+            spec,
+            trade.side,
+            trade.entry_price,
+            adverse_funding_per_unit=adverse_funding,
+            reference_price=mark,
+        )
         trade.profit_lock_moved = True
         trade.save(update_fields=["profit_lock_moved", "stop_loss"])
         create_log(config, BotLog.Level.INFO, f"Paper {trade.side} moved stop to {trade.stop_loss}.",
@@ -1014,7 +1027,11 @@ def process_trend_config(config: TradingBotConfig, now_ms: int | None = None) ->
     fresh = now_ms - state.close_timestamp <= spec.entry_max_delay_ms
     side = trend_entry_side(state, spec, bias)
     if open_trade is None and side and fresh and config.is_running:
-        if spec.confirm_5m:
+        if spec.btc_non_opposition and config.symbol != "BTCUSDT":
+            btc_4h = _closed_candles(client.trading_klines("BTCUSDT", "4h", TREND_KLINE_LIMIT))
+            if btc_opposes(side, trend_biases(btc_4h, [state.close_timestamp])[0]):
+                side = None
+        if side and spec.confirm_5m:
             # Include the final two candles even when this cycle is 15 minutes late.
             five = client.trading_klines(config.symbol, "5m", 8)
             closes = {int(c["close_timestamp"]): float(c["close"]) for c in five
@@ -1117,12 +1134,30 @@ def _run_trend_cycle(config: TradingBotConfig) -> None:
 
 def _update_streamed_position(config: TradingBotConfig) -> None:
     trade = Trade.objects.filter(
-        user_id=config.user_id, symbol=config.symbol, status=Trade.Status.OPEN, is_paper=True,
+        user_id=config.user_id, symbol=config.symbol, status=Trade.Status.OPEN,
     ).first()
     mark = latest_mark_quote(config.symbol)
     if trade is None or mark is None or mark["event_ms"] <= trade.opened_at.timestamp() * 1000:
         return
-    if spec_for_trade(trade) is not None:
+    spec = spec_for_trade(trade)
+    if not trade.is_paper:
+        # Zero-REST check on the 1s stream; only hits Binance once when the profit-lock trigger fires.
+        if (
+            spec is not None
+            and spec.arm_r
+            and not trade.profit_lock_moved
+            and trend_target_hit(trade.side, float(mark["price"]), float(trade.take_profit_1))
+        ):
+            backoff_key = f"trading:live_lock_backoff:{trade.pk}"
+            if redis_client.get(backoff_key) in (b"1", "1"):
+                return
+            try:
+                _manage_live_trend_trade(config, trade, float(mark["price"]))
+            except Exception:
+                redis_client.set(backoff_key, "1", ex=15)
+                raise
+        return
+    if spec is not None:
         # Trend trades: fixed stop and one partial take profit, no trailing.
         _manage_trend_trade(config, trade, float(mark["price"]))
         return
@@ -1157,12 +1192,26 @@ def update_streamed_paper_positions() -> None:
     if not symbols:
         return
     open_paper_trades = _open_trades_for_config().filter(is_paper=True)
+    armable_live_tags = sorted(sp.tag for sp in TREND_SPECS.values() if sp.arm_r)
+    open_armable_live_trades = _open_trades_for_config().filter(
+        is_paper=False,
+        profit_lock_moved=False,
+    )
+    live_arm_filter = (
+        Q(*[Exists(open_armable_live_trades.filter(setup_tags__contains=[tag])) for tag in armable_live_tags], _connector=Q.OR)
+        if armable_live_tags
+        else Q(pk__in=[])
+    )
+    paper_filter = (
+        (
+            Q(user__is_staff=True)
+            | Q(Exists(open_paper_trades.filter(open_reason="Manual entry")))
+            | Q(*[Exists(open_paper_trades.filter(setup_tags__contains=[tag])) for tag in sorted(TREND_TAGS)], _connector=Q.OR)
+        )
+        & Exists(open_paper_trades)
+    )
     configs = TradingBotConfig.objects.filter(
         symbol__in=symbols,
-    ).filter(
-        Q(user__is_staff=True)
-        | Q(Exists(open_paper_trades.filter(open_reason="Manual entry")))
-        | Q(*[Exists(open_paper_trades.filter(setup_tags__contains=[tag])) for tag in sorted(TREND_TAGS)], _connector=Q.OR),
-    ).filter(Exists(open_paper_trades)).select_related("user")
+    ).filter(paper_filter | live_arm_filter).select_related("user")
     for config in configs:
         _run_bot_cycle(config, _update_streamed_position)

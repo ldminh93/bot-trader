@@ -660,9 +660,9 @@ export function SettingsConsole() {
               </Field>
               {config.strategy_mode === "breakout_1h" && (
                 <p className="sm:col-span-2 text-xs leading-5 text-[var(--muted)]">
-                  A uses 1h signals, a 4h trend and two 5m closes beyond the 48h channel.
-                  The initial stop is 20% wider. The bot moves it once to protect 0.30% before costs
-                  and holds the full position until the stop or a 72h channel exit.
+                  A uses 1h signals, a 4h trend (with BTC 4h non-opposition) and two 5m closes beyond the 48h channel.
+                  Positions size to constant stop risk (3.4% of base notional, capped at 1.5x) with a 20% wider stop,
+                  move the stop once to protect 0.30% plus accrued adverse funding, and hold until the stop or a 72h channel exit.
                 </p>
               )}
               <Field label="Signal timeframe">
