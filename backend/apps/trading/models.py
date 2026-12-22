@@ -42,6 +42,18 @@ class AutoScannerSettings(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
 
 
+def default_position_margin_usdt():
+    from django.conf import settings
+
+    return getattr(settings, "TRADING_DEFAULT_POSITION_MARGIN_USDT", None)
+
+
+def default_leverage():
+    from django.conf import settings
+
+    return getattr(settings, "TRADING_DEFAULT_LEVERAGE", 10)
+
+
 class TradingBotConfig(models.Model):
     class MarginType(models.TextChoices):
         ISOLATED = "isolated", "Isolated"
@@ -51,7 +63,7 @@ class TradingBotConfig(models.Model):
     symbol = models.CharField(max_length=24, default="BTCUSDT")
     timeframe_signal = models.CharField(max_length=8, default="15m")
     timeframe_trend = models.CharField(max_length=8, default="1h")
-    leverage = models.PositiveSmallIntegerField(default=10)
+    leverage = models.PositiveSmallIntegerField(default=default_leverage)
     margin_type = models.CharField(max_length=12, choices=MarginType.choices, default=MarginType.ISOLATED)
     risk_per_trade_percent = models.DecimalField(max_digits=5, decimal_places=2, default=1)
     max_daily_loss_percent = models.DecimalField(max_digits=5, decimal_places=2, default=3)
@@ -142,6 +154,17 @@ class TradingBotConfig(models.Model):
         blank=True,
         help_text="Which top-movers side (gainer/long or loser/short) this coin was registered from. Null for manually added coins.",
     )
+    class StrategyMode(models.TextChoices):
+        CLASSIC = "classic", "Classic MA signal (15m)"
+        BREAKOUT_1H = "breakout_1h", "Breakout 1h with 4h trend, 30% at 1R"
+        DONCHIAN_4H = "donchian_4h", "Donchian 4h trend following"
+
+    strategy_mode = models.CharField(
+        max_length=20,
+        choices=StrategyMode.choices,
+        default=StrategyMode.CLASSIC,
+        help_text="Paper-only channel-breakout modes; see services/trend_strategy_service.py.",
+    )
     live_mode_requested = models.BooleanField(
         default=False,
         help_text="Account-wide: applies to every scanner coin, kept in sync across all of a user's configs.",
@@ -152,6 +175,7 @@ class TradingBotConfig(models.Model):
         decimal_places=8,
         null=True,
         blank=True,
+        default=default_position_margin_usdt,
         help_text="Fixed margin allocated to each new position. Null uses risk-based sizing. "
         "Account-wide: applies to every scanner coin, kept in sync across all of a user's configs.",
     )
@@ -167,7 +191,7 @@ class TradingBotConfig(models.Model):
     )
     auto_suppress_losing_tags = models.BooleanField(
         default=True,
-        help_text="Block entries when a setup tag has <40% win rate over 20+ recent trades. "
+        help_text="Block setup tags with negative net PnL over the last 20 trades for the same symbol, side and mode. "
         "Account-wide: applies to every scanner coin, kept in sync across all of a user's configs.",
     )
     funding_rate_threshold = models.DecimalField(
@@ -196,7 +220,7 @@ class TradingBotConfig(models.Model):
     )
     auto_suppress_losing_symbols = models.BooleanField(
         default=False,
-        help_text="Block entries on this symbol when its last 20+ closed trades have <40% win rate. "
+        help_text="Block this symbol when its last 20 closed trades in the current mode have negative net PnL. "
         "Account-wide: applies to every scanner coin, kept in sync across all of a user's configs.",
     )
     partial_entry_enabled = models.BooleanField(

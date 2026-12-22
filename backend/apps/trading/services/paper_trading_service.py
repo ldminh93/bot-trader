@@ -18,7 +18,7 @@ def refresh_replay_candles(trade: Trade) -> None:
     """
     timeframe = (trade.replay_payload or {}).get("entry_timeframe", "15m")
     try:
-        klines = BinanceService().fetch_klines(trade.symbol, timeframe, limit=150)
+        klines = BinanceService().fetch_klines(trade.symbol, timeframe, limit=150, require_real=True)
         if len(klines) >= 100:
             trade.replay_payload = {
                 **(trade.replay_payload or {}),
@@ -180,8 +180,10 @@ class PaperTradingService:
         tp3_trailing_percent: float = 0,
         early_breakeven_r: float = 0,
         lock_profit_r: float = 0,
+        execution_price: float | None = None,
     ) -> Trade:
         price = Decimal(str(current_price))
+        fill = price if execution_price is None else Decimal(str(execution_price))
         direction = Decimal("1") if trade.side == Trade.Side.LONG else Decimal("-1")
         raw_pnl = (price - trade.entry_price) * trade.remaining_quantity * direction
         trade.unrealized_pnl = raw_pnl
@@ -195,10 +197,10 @@ class PaperTradingService:
         _apply_profit_steps(trade, price, atr, trailing_multiplier, early_breakeven_r, lock_profit_r)
 
         if not trade.tp1_hit and PaperTradingService._target_reached(trade, price, trade.take_profit_1):
-            PaperTradingService._partial_close(trade, price, Decimal("0.30"))
+            PaperTradingService._partial_close(trade, fill, Decimal("0.30"))
             trade.tp1_hit = True
         if not trade.tp2_hit and PaperTradingService._target_reached(trade, price, trade.take_profit_2):
-            PaperTradingService._partial_close(trade, price, Decimal("0.40"))
+            PaperTradingService._partial_close(trade, fill, Decimal("0.40"))
             trade.tp2_hit = True
 
         stop_hit = (
@@ -213,7 +215,7 @@ class PaperTradingService:
                 trade.tp3_hit = True
                 trade.tp3_trail_price = price
             else:
-                PaperTradingService.close_trade(trade, price, "Take profit 3")
+                PaperTradingService.close_trade(trade, fill, "Take profit 3")
                 return trade
 
         # Advance the TP3 trailing high-water mark and detect trail-stop
@@ -232,7 +234,7 @@ class PaperTradingService:
         if stop_hit or tp3_trail_stop_hit:
             PaperTradingService.close_trade(
                 trade,
-                price,
+                fill,
                 "TP3 trailing stop" if tp3_trail_stop_hit else "Stop loss or trailing stop",
             )
         else:

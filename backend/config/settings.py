@@ -13,6 +13,8 @@ if not Path("/.dockerenv").exists():
         "ENABLE_LIVE_TRADING",
         "FERNET_KEY",
         "CORS_ALLOWED_ORIGINS",
+        "TRADING_FIXED_SYMBOLS",
+        "TRADING_MAX_SPREAD_BPS",
     ):
         value = local_env.get(key)
         if value is not None:
@@ -118,6 +120,12 @@ CHANNEL_LAYERS = {
 
 CELERY_BROKER_URL = REDIS_URL
 CELERY_RESULT_BACKEND = REDIS_URL
+TRADING_FIXED_SYMBOLS = tuple(dict.fromkeys(
+    symbol.strip().upper()
+    for symbol in os.getenv("TRADING_FIXED_SYMBOLS", "").split(",")
+    if symbol.strip()
+))
+TRADING_MAX_SPREAD_BPS = float(os.getenv("TRADING_MAX_SPREAD_BPS", "5"))
 CELERY_BEAT_SCHEDULE = {
     "run-active-bots": {
         "task": "apps.trading.tasks.run_active_bots",
@@ -139,7 +147,35 @@ CELERY_BEAT_SCHEDULE = {
         "schedule": 86400.0,  # once per day
     },
 }
+if TRADING_FIXED_SYMBOLS:
+    del CELERY_BEAT_SCHEDULE["auto-register-top-movers"]
+    CELERY_BEAT_SCHEDULE["update-streamed-paper-positions"] = {
+        "task": "apps.trading.tasks.update_streamed_paper_positions",
+        "schedule": 1.0,
+        "options": {"expires": 2},
+    }
 
 BINANCE_TESTNET = os.getenv("BINANCE_TESTNET", "true").lower() == "true"
 ENABLE_LIVE_TRADING = os.getenv("ENABLE_LIVE_TRADING", "false").lower() == "true"
+
+
+def _optional_decimal_env(name):
+    from decimal import Decimal, InvalidOperation
+
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return None
+    try:
+        value = Decimal(raw)
+    except InvalidOperation as exc:
+        raise ValueError(f"{name} must be a number, got {raw!r}") from exc
+    if value <= 0:
+        raise ValueError(f"{name} must be positive")
+    return value
+
+
+# Initial position margin for configs that have none (seeded at server start by
+# apply_trading_defaults, and the default for new configs). The Settings page owns it after that.
+TRADING_DEFAULT_POSITION_MARGIN_USDT = _optional_decimal_env("TRADING_DEFAULT_POSITION_MARGIN_USDT")
+TRADING_DEFAULT_LEVERAGE = int(os.getenv("TRADING_DEFAULT_LEVERAGE", "10"))
 FERNET_KEY = os.getenv("FERNET_KEY", "")

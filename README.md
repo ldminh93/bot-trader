@@ -11,6 +11,8 @@ Paper trading is the default and works without Binance credentials. Real orders 
 3. Explicit `live_mode_requested=true` in the user bot configuration.
 4. Successful symbol precision and minimum-notional validation.
 
+Fixed-symbol mode always opens new positions in paper mode. Existing live positions still use their exchange-side protective orders and can be reconciled if their live settings and credentials remain enabled.
+
 Keep withdrawals disabled on every API key. Start on Binance Futures testnet and validate the strategy with paper data before considering live mode.
 
 ## Stack
@@ -19,7 +21,7 @@ Keep withdrawals disabled on every API key. Start on Binance Futures testnet and
 - Django 5, Django REST Framework, Simple JWT
 - Django Channels with JWT-authenticated WebSockets
 - PostgreSQL, Redis, Celery worker and beat
-- Binance USDT-M Futures REST API with deterministic mock fallback for public market data
+- Binance USDT-M Futures REST API and market data WebSockets
 - Docker Compose
 
 ## Quick start with Docker
@@ -54,7 +56,23 @@ Open:
 - Django admin: http://localhost:8080/admin/
 - API status: http://localhost:8080/api/status
 
-Register a user, sign in, select a symbol, and press **Start bot**. The Celery beat scheduler evaluates active bots every five seconds. Public Binance failures automatically use deterministic mock market data so the paper workflow remains usable.
+With the example environment, configure the BTCUSDT and SOLUSDT paper scanner for the admin who generates signals:
+
+```bash
+docker compose exec backend python manage.py configure_fixed_scanner YOUR_ADMIN_USERNAME
+```
+
+For an existing deployment, add `TRADING_FIXED_SYMBOLS=BTCUSDT,SOLUSDT` to its environment and rebuild/recreate the services before running the command. The command pauses entries on the admin's other symbols and turns off top-mover registration. Existing positions remain eligible for management. Clear `TRADING_FIXED_SYMBOLS` if you want to use the legacy scanner.
+
+The feed service writes Binance mark prices and best bid/ask to Redis. New entries require a recent quote and an acceptable spread, and automated entries evaluate closed candles with 15m/1h defaults. The position task checks paper SL/TP roughly once per second using mark price for triggers and bid/ask for simulated fills when available. The signal scheduler runs every 20 seconds. Missing or stale quotes block entries, and market decisions require real candles.
+
+## Comparing strategies
+
+Select a strategy in the dashboard's Backtest panel. **Relaxed trend filters** lowers the score threshold to 45 and uses a distance-to-MA entry check. **MA7 or MA25 pullback** accepts a retest of either moving average. Both profiles keep higher-timeframe alignment and drop the additional confirmed-state and MA7-slope requirements. The panel reports net PnL, win rate, profit factor and closed-trade drawdown.
+
+On 15m, select a 48-hour or 7-day sample. The replay uses 1m contract candles for simulated execution. If both a stop and a target are inside one execution candle, the stop is applied first.
+
+The replay uses the next candle's open for entry, an estimated 2 bps per side for spread and slippage, 5 bps per side for taker fees, and Binance historical funding. Contract OHLC approximates live mark-price triggers and actual fills. The replay omits account-wide history controls. To test separate historical windows, send `end_ms` (UTC epoch milliseconds) to `POST /api/bot/backtest`. Per-symbol paper results are available via `GET /api/trades/stats?mode=paper&symbol=BTCUSDT`.
 
 ## Local development
 
@@ -76,6 +94,12 @@ cd backend && ../.venv/bin/celery -A config worker -l info
 
 ```bash
 cd backend && ../.venv/bin/celery -A config beat -l info
+```
+
+With `TRADING_FIXED_SYMBOLS` set, also run the price feed:
+
+```bash
+python backend/manage.py stream_market_prices
 ```
 
 Frontend:

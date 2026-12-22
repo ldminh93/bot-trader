@@ -88,8 +88,9 @@ def _symbol_detail(symbol: str, rows: list[Trade]) -> dict:
     return base
 
 
-def build_trade_analytics(user) -> dict:
-    closed = list(Trade.objects.filter(user=user, status=Trade.Status.CLOSED))
+def build_trade_analytics(user, *, trades=None) -> dict:
+    trade_history = Trade.objects.filter(user=user) if trades is None else trades
+    closed = list(trade_history.filter(status=Trade.Status.CLOSED))
     by_symbol = sorted(
         (_symbol_detail(symbol, rows) for symbol, rows in _bucket(closed, lambda row: row.symbol).items()),
         key=lambda item: item["realized_pnl"],

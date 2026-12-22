@@ -1,7 +1,8 @@
 import logging
 import re
+from contextlib import nullcontext
 from datetime import timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -36,13 +37,26 @@ from .serializers import (
 )
 from .services.analytics_service import build_trade_analytics
 from .services.auto_scanner_service import sync_top_movers_to_scanner
-from .services.backtest_service import run_backtest
+from .services.trend_strategy_service import (
+    MAX_BACKTEST_DAYS as MAX_TREND_BACKTEST_DAYS,
+    SPECS as TREND_SPECS,
+    run_trend_backtest,
+)
+from .services.backtest_service import (
+    FLEX_1H_LIMIT_PRESET,
+    MAX_REPLAY_CANDLES,
+    REPLAY_WARMUP_CANDLES,
+    relaxed_replay_config,
+    run_backtest,
+)
 from .services.binance_service import BinanceService
 from .services.coin_mirror_service import mirror_admin_coins_to_regular_users
 from .services.credential_service import decrypt_secret, encrypt_secret
 from .services.discord_alert_service import send_discord_alert
 from .services.discord_alert_service import send_trade_replay_export
 from .services.health_service import build_live_sync_health
+from .services.market_feed_service import MarketDataUnavailable, executable_entry_price, latest_mark_quote, paper_exit_price
+from .services.signal_service import TREND_REBOUND_MIN_MA25_SLOPE_PCT
 from .services.live_trading_service import ExistingExchangePosition, LiveTradingDisabled, LiveTradingService
 from .services.market_snapshot_service import collect_market_snapshot
 from .services.indicator_service import calculate_indicators
@@ -299,10 +313,11 @@ class BotConfigPauseAllView(APIView):
 
 class BotConfigScanAllView(APIView):
     def post(self, request):
-        symbols = list(
-            TradingBotConfig.objects.filter(user=request.user, is_running=False).values_list("symbol", flat=True)
-        )
-        TradingBotConfig.objects.filter(user=request.user, is_running=False).update(is_running=True)
+        configs = TradingBotConfig.objects.filter(user=request.user, is_running=False)
+        if settings.TRADING_FIXED_SYMBOLS:
+            configs = configs.filter(symbol__in=settings.TRADING_FIXED_SYMBOLS)
+        symbols = list(configs.values_list("symbol", flat=True))
+        configs.update(is_running=True)
         create_bot_log(
             request.user, "ALL", BotLog.Level.INFO, f"Started scanning all coins ({len(symbols)}).",
             category=BotLog.Category.SCANNER,
@@ -344,6 +359,11 @@ class BotStartView(APIView):
                 {"detail": "Coin configuration not found. Add it first."},
                 status=status.HTTP_404_NOT_FOUND,
             )
+        if settings.TRADING_FIXED_SYMBOLS and config.symbol not in settings.TRADING_FIXED_SYMBOLS:
+            return Response(
+                {"detail": "This symbol is outside the fixed trading universe."},
+                status=status.HTTP_409_CONFLICT,
+            )
         config.is_running = True
         config.save(update_fields=["is_running", "updated_at"])
         create_bot_log(request.user, config.symbol, BotLog.Level.INFO, "Bot started.")
@@ -367,6 +387,12 @@ class BotStopView(APIView):
 class BotClosePositionView(APIView):
     def post(self, request):
         config = get_config(request.user, request.data.get("symbol"))
+        with _position_lock(config) as acquired:
+            if not acquired:
+                return _position_busy()
+            return self.close_position(request, config)
+
+    def close_position(self, request, config):
         trade = Trade.objects.filter(
             user=request.user,
             symbol=config.symbol,
@@ -375,8 +401,10 @@ class BotClosePositionView(APIView):
         if not trade:
             return Response({"detail": "No open position found."}, status=status.HTTP_404_NOT_FOUND)
 
-        metrics = BinanceService().market_metrics(config.symbol, config.timeframe_signal)
-        price = metrics["price"]
+        try:
+            price = _dashboard_exit_price(trade, config)
+        except MarketDataUnavailable as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
         if trade.is_paper:
             PaperTradingService.close_trade(
                 trade,
@@ -409,13 +437,55 @@ class BotClosePositionView(APIView):
         return Response(TradeSerializer(trade).data)
 
 
+def _position_lock(config):
+    if not settings.TRADING_FIXED_SYMBOLS:
+        return nullcontext(True)
+    from .tasks import bot_config_lock
+    return bot_config_lock(config)
+
+
+def _position_busy():
+    return Response(
+        {"detail": "The bot is updating this position. Retry in a moment."},
+        status=status.HTTP_409_CONFLICT,
+    )
+
+
+def _dashboard_exit_price(trade, config):
+    mark = latest_mark_quote(trade.symbol) if trade.symbol in settings.TRADING_FIXED_SYMBOLS else None
+    if mark:
+        return paper_exit_price(trade.symbol, trade.side, mark["price"]) if trade.is_paper else mark["price"]
+    # A manual close can use one real REST quote if streaming is interrupted.
+    try:
+        price = BinanceService().mark_price(config.symbol)
+        if price.is_finite() and price > 0:
+            return price
+    except Exception as exc:
+        raise MarketDataUnavailable(f"{config.symbol} Binance mark price is unavailable.") from exc
+    raise MarketDataUnavailable(f"{config.symbol} Binance mark price is unavailable.")
+
+
 class BotManualOpenView(APIView):
     def post(self, request):
         side = str(request.data.get("side", "")).strip().upper()
         if side not in (Trade.Side.LONG, Trade.Side.SHORT):
             return Response({"detail": "side must be LONG or SHORT."}, status=status.HTTP_400_BAD_REQUEST)
 
-        config = get_config(request.user, request.data.get("symbol"))
+        fixed_symbols = settings.TRADING_FIXED_SYMBOLS
+        symbol = str(request.data.get("symbol") or "BTCUSDT").strip().upper()
+        if fixed_symbols and symbol not in fixed_symbols:
+            return Response(
+                {"detail": "This symbol is outside the fixed trading universe."},
+                status=status.HTTP_409_CONFLICT,
+            )
+        config = get_config(request.user, symbol)
+        with _position_lock(config) as acquired:
+            if not acquired:
+                return _position_busy()
+            config.refresh_from_db(fields=["is_running"])
+            return self.open_position(request, config, side, fixed_symbols)
+
+    def open_position(self, request, config, side, fixed_symbols):
         if not config.is_running:
             return Response(
                 {"detail": "Start the bot for this symbol first — an unstarted config won't manage a position after it opens."},
@@ -430,11 +500,17 @@ class BotManualOpenView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        evaluation = collect_market_snapshot(config)
+        try:
+            evaluation = collect_market_snapshot(config)
+            metrics = evaluation.metrics
+            if metrics.get("source") == "mock" or metrics["price"] <= 0:
+                raise MarketDataUnavailable("Binance market price is unavailable.")
+            price = executable_entry_price(config.symbol, side, metrics["price"])
+        except MarketDataUnavailable as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
         indicators = evaluation.indicators
-        price = evaluation.metrics["price"]
 
-        use_live = bool(config.live_mode_requested and settings.ENABLE_LIVE_TRADING)
+        use_live = bool(config.live_mode_requested and settings.ENABLE_LIVE_TRADING and not fixed_symbols)
         live_service = None
         account_balance = float(config.paper_balance)
         if use_live:
@@ -572,19 +648,25 @@ class BotKillSwitchView(APIView):
         for trade in Trade.objects.filter(user=request.user, status=Trade.Status.OPEN):
             config = next((item for item in configs if item.symbol == trade.symbol), None) or get_config(request.user, trade.symbol)
             try:
-                metrics = BinanceService().market_metrics(trade.symbol, config.timeframe_signal)
-                price = Decimal(str(metrics["price"]))
-                if trade.is_paper:
-                    PaperTradingService.close_trade(trade, price, "Kill switch closed paper position")
-                else:
-                    credential = getattr(request.user, "binance_credential", None)
-                    config.live_mode_requested = True
-                    service = LiveTradingService(credential, config)
-                    if service.client.position_amount(trade.symbol) > 0:
-                        service.close_trade(trade, price, "Kill switch closed live position")
+                with _position_lock(config) as acquired:
+                    if not acquired:
+                        raise RuntimeError("The bot is updating this position. Retry the kill switch in a moment.")
+                    trade.refresh_from_db()
+                    if trade.status == Trade.Status.CLOSED:
+                        closed.append(trade.symbol)
+                        continue
+                    price = Decimal(str(_dashboard_exit_price(trade, config)))
+                    if trade.is_paper:
+                        PaperTradingService.close_trade(trade, price, "Kill switch closed paper position")
                     else:
-                        service.client.cancel_all_algo_orders(trade.symbol)
-                        PaperTradingService.close_trade(trade, price, "Kill switch synced already-closed live position")
+                        credential = getattr(request.user, "binance_credential", None)
+                        config.live_mode_requested = True
+                        service = LiveTradingService(credential, config)
+                        if service.client.position_amount(trade.symbol) > 0:
+                            service.close_trade(trade, price, "Kill switch closed live position")
+                        else:
+                            service.client.cancel_all_algo_orders(trade.symbol)
+                            PaperTradingService.close_trade(trade, price, "Kill switch synced already-closed live position")
                 closed.append(trade.symbol)
             except Exception as exc:
                 errors.append({"symbol": trade.symbol, "detail": str(exc)})
@@ -611,12 +693,16 @@ class MarketSnapshotView(APIView):
             symbol=symbol,
             timeframe=config.timeframe_signal,
         ).first()
-        stale_before = timezone.now() - timedelta(seconds=10)
+        snapshot_age = 25 if symbol in settings.TRADING_FIXED_SYMBOLS else 10
+        stale_before = timezone.now() - timedelta(seconds=snapshot_age)
         live_candles: list | None = None
         if not snapshot or snapshot.created_at < stale_before:
-            evaluation = collect_market_snapshot(config)
-            snapshot = evaluation.snapshot
-            live_candles = evaluation.indicators.candles
+            try:
+                evaluation = collect_market_snapshot(config)
+                snapshot = evaluation.snapshot
+                live_candles = evaluation.indicators.candles
+            except MarketDataUnavailable as exc:
+                return Response({"detail": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
         data = MarketSnapshotSerializer(snapshot).data
         payload = data.setdefault("payload", {})
         legacy_state_map = {
@@ -712,18 +798,31 @@ class MarketScannedTokensView(APIView):
 class AutoScannerSettingsView(APIView):
     def get(self, request):
         settings_obj, _ = AutoScannerSettings.objects.get_or_create(user=request.user)
-        return Response(AutoScannerSettingsSerializer(settings_obj).data)
+        data = AutoScannerSettingsSerializer(settings_obj).data
+        if settings.TRADING_FIXED_SYMBOLS:
+            data["enabled"] = False
+        return Response(data)
 
     def put(self, request):
         settings_obj, _ = AutoScannerSettings.objects.get_or_create(user=request.user)
         serializer = AutoScannerSettingsSerializer(settings_obj, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
+        if settings.TRADING_FIXED_SYMBOLS and serializer.validated_data.get("enabled"):
+            return Response(
+                {"detail": "Top-mover registration is disabled in fixed-symbol mode."},
+                status=status.HTTP_409_CONFLICT,
+            )
         saved = serializer.save()
         return Response(AutoScannerSettingsSerializer(saved).data)
 
 
 class AutoScannerSyncView(APIView):
     def post(self, request):
+        if settings.TRADING_FIXED_SYMBOLS:
+            return Response(
+                {"detail": "Top-mover registration is disabled in fixed-symbol mode."},
+                status=status.HTTP_409_CONFLICT,
+            )
         result = sync_top_movers_to_scanner(request.user)
         return Response(result)
 
@@ -813,7 +912,16 @@ class TradeStatsView(APIView):
         target_user, error = resolve_target_user(request)
         if error:
             return error
-        closed = Trade.objects.filter(user=target_user, status=Trade.Status.CLOSED)
+        mode = request.query_params.get("mode", "all")
+        if mode not in {"all", "paper", "live"}:
+            return Response({"detail": "Mode must be all, paper or live."}, status=status.HTTP_400_BAD_REQUEST)
+        trades = Trade.objects.filter(user=target_user)
+        if mode != "all":
+            trades = trades.filter(is_paper=mode == "paper")
+        symbol = request.query_params.get("symbol")
+        if symbol:
+            trades = trades.filter(symbol=symbol.strip().upper())
+        closed = trades.filter(status=Trade.Status.CLOSED)
         totals = closed.aggregate(
             realized_pnl=Sum("realized_pnl"),
             trades=Count("id"),
@@ -828,7 +936,7 @@ class TradeStatsView(APIView):
             .order_by("day")
         )
         open_pnl = (
-            Trade.objects.filter(user=target_user, status=Trade.Status.OPEN).aggregate(
+            trades.filter(status=Trade.Status.OPEN).aggregate(
                 value=Sum("unrealized_pnl")
             )["value"]
             or 0
@@ -857,7 +965,7 @@ class TradeStatsView(APIView):
                 "peak_balance": peak_balance,
                 "drawdown_pct": drawdown_pct,
                 "daily": daily,
-                "analytics": build_trade_analytics(target_user),
+                "analytics": build_trade_analytics(target_user, trades=trades),
                 "block_reasons": build_block_reason_stats(target_user),
             }
         )
@@ -926,8 +1034,97 @@ class UserPerformanceListView(APIView):
 class BacktestView(APIView):
     def post(self, request):
         config = get_config(request.user, request.data.get("symbol"))
-        limit = int(request.data.get("limit", 320))
-        return Response(run_backtest(config, limit=max(180, min(limit, 500))))
+        strategy = request.data.get("strategy", "configured")
+        if strategy in TREND_SPECS:
+            return self._trend(request, config, strategy)
+        variants = {
+            "configured": None, "trend": False, "with_reversals": True, "ma25_reclaim": False,
+            "balanced": False, "flexible_pullback": False,
+            "long_15m": False, "two_candle_long": False, "two_candle_trend_long": False,
+            "two_candle_short": False, "two_candle_trend_short": False, "flex_1h_limit": False,
+        }
+        long_15m_setups = {
+            "long_15m": "standard", "two_candle_long": "rebound", "two_candle_trend_long": "rebound",
+            "two_candle_short": "rebound_short", "two_candle_trend_short": "rebound_short",
+        }
+        try:
+            limit = int(request.data.get("limit", 320))
+            allow_reversals = variants[strategy]
+            cost_bps = Decimal(str(request.data.get("execution_cost_bps", 2)))
+            requested_tp = request.data.get("tp_r_multiple")
+            tp_multiple = Decimal(str(requested_tp)) if requested_tp is not None else None
+            requested_end = request.data.get("end_ms")
+            end_time = int(requested_end) if requested_end is not None else None
+            if not cost_bps.is_finite() or not 0 <= cost_bps <= 100:
+                raise ValueError
+            if tp_multiple is not None and (not tp_multiple.is_finite() or not 1 <= tp_multiple <= 6):
+                raise ValueError
+            if end_time is not None and not 0 < end_time <= int(timezone.now().timestamp() * 1000):
+                raise ValueError
+            rebound_filters = None
+            if strategy in {"two_candle_trend_long", "two_candle_trend_short"}:
+                slope = Decimal(str(request.data.get("min_ma25_slope_pct", TREND_REBOUND_MIN_MA25_SLOPE_PCT)))
+                if not slope.is_finite() or not 0 <= slope <= 2:
+                    raise ValueError
+                rebound_filters = {"min_ma25_slope_pct": float(slope)}
+        except (ValueError, TypeError, KeyError, InvalidOperation):
+            return Response(
+                {"detail": "Check limit, strategy, historical end_ms, execution cost (0–100 bps), TP multiple (1–6) "
+                           "and MA25 slope (0–2%)."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if strategy in long_15m_setups and config.timeframe_signal != "15m":
+            return Response({"detail": "Switch the signal timeframe to 15m for this single-side replay."},
+                            status=status.HTTP_400_BAD_REQUEST)
+        try:
+            limit = max(180, min(limit, MAX_REPLAY_CANDLES))
+            replay_options = {}
+            if strategy in {"balanced", "flexible_pullback", "flex_1h_limit"}:
+                config = relaxed_replay_config(config, use_existing_signal=strategy == "balanced")
+            if strategy == "flex_1h_limit":
+                # Replay-only preset: MA7/MA25 pullback on 1h with a 4h trend, a
+                # resting maker entry 0.25 ATR beyond the signal close (one candle)
+                # and maker take-profits. The bot's own settings are not changed.
+                config.timeframe_signal, config.timeframe_trend = FLEX_1H_LIMIT_PRESET["timeframes"]
+                # The dashboard window is expressed in 15m candles; keep the same span on 1h.
+                limit = max(144, (limit - REPLAY_WARMUP_CANDLES) // 4 + REPLAY_WARMUP_CANDLES)
+                replay_options = FLEX_1H_LIMIT_PRESET["replay"]
+            if tp_multiple is not None:
+                config.atr_multiplier_tp = tp_multiple
+            result = run_backtest(
+                config, limit=limit, allow_reversals=allow_reversals,
+                execution_cost_bps=cost_bps, end_time=end_time,
+                ma25_reclaim=strategy in {"ma25_reclaim", "flexible_pullback", "flex_1h_limit"},
+                flexible_pullback=strategy in {"flexible_pullback", "flex_1h_limit"},
+                long_15m_setup=long_15m_setups.get(strategy),
+                rebound_filters=rebound_filters,
+                **replay_options,
+            )
+        except MarketDataUnavailable as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        return Response(result)
+
+    @staticmethod
+    def _trend(request, config, mode):
+        try:
+            days = int(request.data.get("days", 365))
+            cost_bps = float(Decimal(str(request.data.get("execution_cost_bps", 2))))
+            requested_end = request.data.get("end_ms")
+            end_time = int(requested_end) if requested_end is not None else None
+            if not 30 <= days <= MAX_TREND_BACKTEST_DAYS or not 0 <= cost_bps <= 100:
+                raise ValueError
+            if end_time is not None and not 0 < end_time <= int(timezone.now().timestamp() * 1000):
+                raise ValueError
+        except (ValueError, TypeError, InvalidOperation):
+            return Response(
+                {"detail": f"Check days (30–{MAX_TREND_BACKTEST_DAYS}), historical end_ms and execution cost (0–100 bps)."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        try:
+            result = run_trend_backtest(config, mode, days=days, end_time=end_time, execution_cost_bps=cost_bps)
+        except MarketDataUnavailable as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        return Response(result)
 
 
 class LogsView(APIView):
@@ -1075,7 +1272,7 @@ class SystemStatusView(APIView):
             {
                 "status": "ok",
                 "paper_trading": True,
-                "live_trading_enabled": settings.ENABLE_LIVE_TRADING,
+                "live_trading_enabled": settings.ENABLE_LIVE_TRADING and not settings.TRADING_FIXED_SYMBOLS,
                 "binance_testnet": settings.BINANCE_TESTNET,
             }
         )

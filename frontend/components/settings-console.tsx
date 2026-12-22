@@ -630,6 +630,13 @@ export function SettingsConsole() {
               <Field label="Leverage">
                 <input className={inputClass} type="number" min="1" max="125" value={config.leverage} onChange={(event) => setConfig({ ...config, leverage: Number(event.target.value) })} />
               </Field>
+              <Field label="Strategy">
+                <select className={inputClass} value={config.strategy_mode ?? "classic"} onChange={(event) => setConfig({ ...config, strategy_mode: event.target.value as BotConfig["strategy_mode"] })}>
+                  <option value="classic">Classic MA signal</option>
+                  <option value="breakout_1h">Breakout 1h · 4h trend · 30% at 1R (paper only)</option>
+                  <option value="donchian_4h">Donchian 4h trend (paper only)</option>
+                </select>
+              </Field>
               <Field label="Signal timeframe">
                 <select className={inputClass} value={config.timeframe_signal} onChange={(event) => setConfig({ ...config, timeframe_signal: event.target.value })}>
                   <option value="1m">1 minute</option>
@@ -1065,8 +1072,7 @@ export function SettingsConsole() {
                   </Field>
                 </div>
                 <p className="mt-3 text-xs leading-5 text-[var(--muted)]">
-                  Auto-suppress blocks entries whose setup tag (e.g. <code className="rounded bg-[var(--surface-raised)] px-1">state:confirmed_uptrend</code>) has &lt;40% win rate over its last 20+ closed trades.
-                  Auto-suppress losing symbols applies the same &lt;40%/20-trade rule per coin instead of per tag.
+                  Auto-suppression checks net PnL over the last 20 closed trades. Setup tags are evaluated within the same symbol, side and trading mode. Symbol suppression uses the same symbol and trading mode.
                 </p>
               </div>
 

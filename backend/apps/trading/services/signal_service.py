@@ -101,6 +101,191 @@ class SignalResult:
     forced_take_profit_2: float | None = None
 
 
+def score_two_candle_long(candles: list[dict], trend_state: TrendState) -> SignalResult:
+    red, green = candles[-2:]
+    if red["close"] < red["open"] and green["close"] > max(green["open"], red["high"]):
+        return SignalResult(
+            "LONG", 0, 0, ["Green candle closed above the preceding red candle's high"],
+            trend_state.value, 1.0,
+        )
+    return SignalResult("NO_TRADE", 0, 0, ["No red-to-green high breakout"], trend_state.value, 0)
+
+
+# ── Two-candle rebound filters (15m LONG-only replay) ─────────────────────────
+# Optional gates layered on top of score_two_candle_long. Every key defaults to
+# "off" so the plain rebound baseline stays reproducible. They only read the
+# closed signal candles, so they can be evaluated at the signal candle close.
+# Supported keys (all optional):
+#   require_ma25_reclaim: green closes above MA25 and the two-candle cluster traded at/below it
+#   require_above_ma25: green closes above MA25
+#   min_ma25_slope_pct: MA25 change over five candles must be at least N percent
+#   min_volume_ratio: confirmation-candle volume must be at least N x its MA20
+#   min_adx: 15m ADX must be at least N
+#   max_stop_atr: skip when close-to-stop distance exceeds N ATR
+#   min_risk_percent: skip when the stop is so tight that costs dominate
+#   max_body_atr: skip oversized confirmation candles
+#   disable_early_exit: management option read by the backtest, not an entry gate
+
+# Replay-only presets "two_candle_trend_long"/"two_candle_trend_short": keep the
+# setup only while MA25 has moved at least this much over five 15m candles (up
+# for LONG, down for SHORT). Chosen for LONG on 17 weekly BTCUSDT/SOLUSDT windows
+# (Aug-Dec 2026). Both sides FAILED the earlier Apr-Aug 2026 holdout, so these
+# are research replays only. Not used by the live/paper bot.
+TREND_REBOUND_MIN_MA25_SLOPE_PCT = 0.3
+
+
+def two_candle_entry_context(
+    indicators: IndicatorResult, stop_buffer_atr: float, round_trip_cost_pct: float, side: str = "LONG",
+) -> dict:
+    """Describe the closed two-candle setup. Directional fields are measured in
+    the trade direction (sign-flipped for SHORT), so a positive slope or MA25
+    distance always favours the trade and the same filters work for both sides."""
+    candles = indicators.candles
+    setup, confirm = candles[-2:]
+    direction = 1 if side == "LONG" else -1
+    atr = indicators.atr or 0.0
+    close = float(confirm["close"])
+    ma25 = indicators.ma25
+    if direction == 1:
+        stop = min(setup["low"], confirm["low"]) - atr * stop_buffer_atr
+        crossed_ma25 = close > ma25 and min(setup["low"], confirm["low"]) <= ma25
+    else:
+        stop = max(setup["high"], confirm["high"]) + atr * stop_buffer_atr
+        crossed_ma25 = close < ma25 and max(setup["high"], confirm["high"]) >= ma25
+    risk_percent = direction * (close - stop) / close * 100 if close else 0.0
+    prior_ma25 = candles[-6].get("ma25") if len(candles) >= 6 else None
+    ma25_slope = (ma25 / prior_ma25 - 1) * 100 if prior_ma25 else 0.0
+    lookback = candles[-21:-1]
+    return {
+        "side": side,
+        "body_atr": round(direction * (confirm["close"] - confirm["open"]) / atr, 3) if atr else 0.0,
+        "red_body_atr": round(direction * (setup["open"] - setup["close"]) / atr, 3) if atr else 0.0,
+        "close_vs_ma25_atr": round(direction * (close - ma25) / atr, 3) if atr else 0.0,
+        "close_vs_ma99_atr": round(direction * (close - indicators.ma99) / atr, 3) if atr else 0.0,
+        "reclaimed_ma25": bool(crossed_ma25),
+        "ma25_slope_pct": round(direction * ma25_slope, 4),
+        "ma25_above_ma99": bool(direction * (ma25 - indicators.ma99) > 0),
+        "stop_atr": round(direction * (close - stop) / atr, 3) if atr else 0.0,
+        "risk_percent": round(risk_percent, 4),
+        "cost_to_risk": round(round_trip_cost_pct / risk_percent, 3) if risk_percent > 0 else None,
+        "return_20_pct": round(direction * (close / lookback[0]["close"] - 1) * 100, 3) if lookback else 0.0,
+        "atr_ratio": round(atr / indicators.atr_ma20, 3) if indicators.atr_ma20 else None,
+        "volume_ratio": round(indicators.volume / indicators.volume_ma20, 3) if indicators.volume_ma20 else None,
+        "adx": round(indicators.adx, 2),
+    }
+
+
+def two_candle_filter_block_reason(context: dict, filters: dict | None) -> str | None:
+    if not filters:
+        return None
+    if filters.get("require_ma25_reclaim") and not context["reclaimed_ma25"]:
+        return "Setup did not cross MA25 in the trade direction"
+    if filters.get("require_above_ma25") and context["close_vs_ma25_atr"] <= 0:
+        return "Setup closed on the wrong side of MA25"
+    min_slope = filters.get("min_ma25_slope_pct")
+    if min_slope is not None and context["ma25_slope_pct"] < float(min_slope):
+        return f"MA25 slope in the trade direction is below {float(min_slope):g}% over five candles"
+    min_volume = filters.get("min_volume_ratio")
+    if min_volume is not None and (context["volume_ratio"] or 0) < float(min_volume):
+        return f"Confirmation volume is below {float(min_volume):g}x MA20"
+    min_adx = filters.get("min_adx")
+    if min_adx is not None and context["adx"] < float(min_adx):
+        return f"ADX is below {float(min_adx):g}"
+    max_stop = filters.get("max_stop_atr")
+    if max_stop is not None and context["stop_atr"] > float(max_stop):
+        return f"Rebound stop is wider than {float(max_stop):g} ATR"
+    min_risk = filters.get("min_risk_percent")
+    if min_risk is not None and context["risk_percent"] < float(min_risk):
+        return f"Rebound stop is tighter than {float(min_risk):g}% (costs dominate)"
+    max_body = filters.get("max_body_atr")
+    if max_body is not None and context["body_atr"] > float(max_body):
+        return f"Confirmation candle body exceeds {float(max_body):g} ATR"
+    return None
+
+
+def score_two_candle_short(candles: list[dict], trend_state: TrendState) -> SignalResult:
+    """Mirror of score_two_candle_long: a red candle closes below the preceding green candle's low."""
+    green, red = candles[-2:]
+    if green["close"] > green["open"] and red["close"] < min(red["open"], green["low"]):
+        return SignalResult(
+            "SHORT", 0, 0, ["Red candle closed below the preceding green candle's low"],
+            trend_state.value, 1.0,
+        )
+    return SignalResult("NO_TRADE", 0, 0, ["No green-to-red low breakdown"], trend_state.value, 0)
+
+
+def ma25_direction(indicators: IndicatorResult, adx_min: float) -> TrendState:
+    if indicators.adx < adx_min:
+        return TrendState.SIDEWAY
+    if indicators.price > indicators.ma25 > indicators.ma99:
+        if indicators.price > indicators.ma7 > indicators.ma25 and indicators.adx >= adx_min * 1.2:
+            return TrendState.CONFIRMED_UPTREND
+        return TrendState.EARLY_UPTREND
+    if indicators.price < indicators.ma25 < indicators.ma99:
+        if indicators.price < indicators.ma7 < indicators.ma25 and indicators.adx >= adx_min * 1.2:
+            return TrendState.CONFIRMED_DOWNTREND
+        return TrendState.EARLY_DOWNTREND
+    return TrendState.SIDEWAY
+
+
+def score_ma25_reclaim(
+    config, indicators: IndicatorResult, state: TrendState, higher_state: TrendState, *,
+    allow_ma7: bool = False,
+) -> SignalResult:
+    """Score a close back through MA25 in the direction of the higher timeframe."""
+    if state == TrendState.SIDEWAY:
+        return SignalResult("NO_TRADE", 0, 0, ["MA25 trend or ADX is unconfirmed"], state.value, 0)
+    is_long = state in {TrendState.EARLY_UPTREND, TrendState.CONFIRMED_UPTREND}
+    side = "LONG" if is_long else "SHORT"
+    trend_suffix = "UPTREND" if is_long else "DOWNTREND"
+    if not higher_state.value.endswith(trend_suffix) or not (config.enable_long if is_long else config.enable_short):
+        return SignalResult("NO_TRADE", 0, 0, [f"{side} requires aligned MA25 trends and an enabled side"], state.value, 0)
+
+    if indicators.atr <= 0 or (
+        indicators.atr_ma20 > 0
+        and not ATR_REGIME_MIN_RATIO <= indicators.atr / indicators.atr_ma20 <= ATR_REGIME_MAX_RATIO
+    ):
+        return SignalResult("NO_TRADE", 0, 0, ["ATR is outside the entry range"], state.value, 0)
+    previous, current = indicators.candles[-2:]
+    levels = [(previous["ma25"], indicators.ma25)]
+    fast_aligned = indicators.ma7 > indicators.ma25 if is_long else indicators.ma7 < indicators.ma25
+    if allow_ma7 and fast_aligned and previous["ma7"] is not None:
+        levels.append((previous["ma7"], indicators.ma7))
+    if is_long:
+        touched = any(
+            current["close"] > level and (previous["close"] <= prior or current["low"] <= level)
+            for prior, level in levels
+        )
+        resumed = current["close"] > max(current["open"], previous["close"])
+    else:
+        touched = any(
+            current["close"] < level and (previous["close"] >= prior or current["high"] >= level)
+            for prior, level in levels
+        )
+        resumed = current["close"] < min(current["open"], previous["close"])
+    if not (touched and resumed):
+        return SignalResult("NO_TRADE", 0, 0, [f"{side} has no confirmed MA25 pullback"], state.value, 0)
+
+    extended = extended_move_block_reason(
+        side, indicators.candles, config.extended_move_lookback_candles, float(config.extended_move_min_pct) / 100,
+    )
+    if extended:
+        return SignalResult("NO_TRADE", 0, 0, [extended], state.value, 0)
+
+    score = 55  # Aligned timeframes, pullback touch and directional close.
+    if indicators.volume > indicators.volume_ma20:
+        score += 4
+    if (current["delta"] > 0 if is_long else current["delta"] < 0):
+        score += 8
+    long_score, short_score = (score, 0) if is_long else (0, score)
+    if score < config.entry_score_threshold:
+        return SignalResult("NO_TRADE", long_score, short_score, [f"{side} score below threshold"], state.value, 0)
+    return SignalResult(
+        side, long_score, short_score, [f"{side} moving-average pullback with aligned trend"],
+        state.value, risk_multiplier_for_state(state),
+    )
+
+
 def entry_location_block_reason(
     side: str,
     price: float,
@@ -324,6 +509,7 @@ def score_signal(
     oi_history: list[float] | None = None,
     extended_move_lookback_candles: int = EXTENDED_MOVE_LOOKBACK_CANDLES,
     extended_move_min_pct: float = EXTENDED_MOVE_MIN_PCT,
+    allow_reversals: bool = True,
 ) -> SignalResult:
     state = TrendState(trend_state)
     candles = signal_data.candles
@@ -335,7 +521,7 @@ def score_signal(
     # Checked first and returned immediately — this pattern is meant to catch
     # a reversal before G1-G3 would ever confirm a new trend, so it can't be
     # gated behind them. See detect_ma_stack_reversal for the pattern itself.
-    if enable_long:
+    if allow_reversals and enable_long:
         long_reversal = detect_ma_stack_reversal(
             candles, signal_data.ma7, signal_data.ma25, signal_data.ma99, "LONG", signal_data.volume_ma20
         )
@@ -353,7 +539,7 @@ def score_signal(
                 forced_take_profit_1=long_reversal.middle_ma,
                 forced_take_profit_2=long_reversal.top_ma,
             )
-    if enable_short:
+    if allow_reversals and enable_short:
         short_reversal = detect_ma_stack_reversal(
             candles, signal_data.ma7, signal_data.ma25, signal_data.ma99, "SHORT", signal_data.volume_ma20
         )
@@ -391,7 +577,8 @@ def score_signal(
     # ── Sideway: special reversal pattern (unchanged logic) ──────────────────
     if state == TrendState.SIDEWAY and not long_pullback_recovery and not short_pullback_recovery:
         if (
-            enable_long
+            allow_reversals
+            and enable_long
             and is_bullish_reversal_pattern(candles)
             and signal_data.volume > signal_data.volume_ma20
             and deltas[-1] > 0

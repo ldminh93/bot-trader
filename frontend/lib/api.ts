@@ -2,6 +2,7 @@ import type {
   AutoScannerSettings,
   AutoScannerSyncResult,
   BacktestResult,
+  BacktestStrategy,
   BotConfig,
   BotLog,
   CoinCatalogEntry,
@@ -107,10 +108,10 @@ async function request<T>(
 }
 
 export const api = {
-  async login(email: string, password: string) {
+  async login(username: string, password: string) {
     const result = await request<{ access: string; refresh: string }>("/auth/login", {
       method: "POST",
-      body: JSON.stringify({ username: email.toLowerCase(), password }),
+      body: JSON.stringify({ username, password }),
     });
     localStorage.setItem("access_token", result.access);
     localStorage.setItem("refresh_token", result.refresh);
@@ -163,8 +164,11 @@ export const api = {
   pauseAllConfigs: () => request<PauseAllResult>("/bot/config/pause-all", { method: "POST" }),
   scanAllConfigs: () => request<ScanAllResult>("/bot/config/scan-all", { method: "POST" }),
   removeAllConfigs: () => request<RemoveAllResult>("/bot/config/remove-all", { method: "POST" }),
-  backtest: (symbol: string, limit = 320) =>
-    request<BacktestResult>("/bot/backtest", { method: "POST", body: JSON.stringify({ symbol, limit }) }),
+  backtest: (symbol: string, limit = 320, strategy: BacktestStrategy = "configured", tpMultiple?: number, days?: number) =>
+    request<BacktestResult>("/bot/backtest", {
+      method: "POST",
+      body: JSON.stringify({ symbol, limit, strategy, tp_r_multiple: tpMultiple, days }),
+    }),
   snapshot: (symbol: string) => request<MarketSnapshot>(`/market/snapshot?symbol=${symbol}`),
   opportunities: () => request<OpportunityItem[]>("/market/opportunities"),
   topMovers: (limit = 20, quote = "USDT") =>
