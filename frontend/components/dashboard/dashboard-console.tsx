@@ -20,6 +20,7 @@ import { Button } from "@/components/ui/button";
 import { Panel, PanelHeader } from "@/components/ui/panel";
 import { useDashboard } from "@/hooks/use-dashboard";
 import { useLiveKlines } from "@/hooks/use-live-klines";
+import { useLiveMarkPrice } from "@/hooks/use-live-mark-price";
 import { api } from "@/lib/api";
 import type { BacktestResult, BacktestStrategy, BotConfig, Candle, LiveSyncHealth } from "@/lib/types";
 import { formatNumber, formatPrice, pnlColor } from "@/lib/utils";
@@ -76,7 +77,25 @@ export function DashboardConsole() {
     return () => { if (cycleTimerRef.current) clearInterval(cycleTimerRef.current); };
   }, [snapshot?.created_at]);
 
-  const openPosition = trades.find((trade) => trade.status === "OPEN");
+  const liveMark = useLiveMarkPrice(symbol);
+  const backendOpenPosition = trades.find((trade) => trade.status === "OPEN");
+  // Re-price the open position on every mark tick, using the backend's own
+  // formulas (paper_trading_service.refresh_unrealized_pnl / _margin_basis).
+  // Live trades get Binance's position PnL on the next bot cycle anyway.
+  const openPosition = backendOpenPosition && liveMark
+    ? (() => {
+        const direction = backendOpenPosition.side === "LONG" ? 1 : -1;
+        const unrealized = (liveMark.price - Number(backendOpenPosition.entry_price))
+          * Number(backendOpenPosition.remaining_quantity) * direction;
+        const marginBasis = backendOpenPosition.leverage > 0
+          ? Number(backendOpenPosition.entry_price) * Number(backendOpenPosition.quantity) / backendOpenPosition.leverage
+          : 0;
+        const roi = marginBasis ? (Number(backendOpenPosition.realized_pnl) + unrealized) / marginBasis * 100 : 0;
+        return { ...backendOpenPosition, unrealized_pnl: String(unrealized), pnl_percent: String(roi) };
+      })()
+    : backendOpenPosition;
+  const displayPrice = liveMark?.price ?? (snapshot ? Number(snapshot.price) : null);
+  const displayFunding = liveMark?.fundingRate ?? (snapshot ? Number(snapshot.funding_rate) : null);
   const liveModeEnabled = Boolean(config?.live_mode_requested && config.live_trading_available);
   const modeLabel = liveModeEnabled
     ? "LIVE"
@@ -251,7 +270,7 @@ export function DashboardConsole() {
             </div>
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
               <span className="font-mono text-base font-bold sm:text-lg">
-                {snapshot ? formatPrice(snapshot.price) : "-"}
+                {displayPrice != null ? formatPrice(displayPrice) : "-"}
               </span>
               <span className="rounded-md bg-[var(--surface-raised)] px-2 py-0.5 font-mono text-[10px] font-bold text-[var(--muted)]">
                 {snapshot?.strategy_label ?? (config?.strategy_mode === "donchian_4h" ? "Donchian 4h" : "Breakout A")}
@@ -259,7 +278,7 @@ export function DashboardConsole() {
               <span className="text-[var(--muted)]">
                 Funding{" "}
                 <strong className="font-mono text-[var(--text)]">
-                  {snapshot ? `${(Number(snapshot.funding_rate) * 100).toFixed(4)}%` : "-"}
+                  {displayFunding != null ? `${(displayFunding * 100).toFixed(4)}%` : "-"}
                 </strong>
               </span>
               <span className={`font-mono text-[11px] font-bold ${liveModeEnabled ? "text-[var(--negative)]" : "text-[var(--warning)]"}`}>
@@ -628,7 +647,7 @@ export function DashboardConsole() {
 
             <Panel className="min-w-0">
               <PanelHeader title="Recent trades" />
-              <TradeTable trades={trades.slice(0, 12)} />
+              <TradeTable trades={trades.slice(0, 12).map((trade) => (trade.id === openPosition?.id ? openPosition : trade))} />
             </Panel>
           </>
         )}
