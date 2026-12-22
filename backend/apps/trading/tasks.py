@@ -17,6 +17,7 @@ from .serializers import BotLogSerializer, MarketSnapshotSerializer, TradeSerial
 from .services.auto_scanner_service import log_scanner_event, sync_top_movers_to_scanner
 from .services.paper_trading_service import PaperTradingService
 from .services.live_trading_service import ExistingExchangePosition, LiveTradingService
+from .services import trend_live_service
 from .services.decision_ledger_service import GateCode, prune_old_decisions, record_rejection, record_taken
 from .services.outcome_service import resolve_outcomes
 from .services.excursion_service import update_excursion
@@ -821,17 +822,47 @@ def _trend_exit_price(config: TradingBotConfig, side: str, mark: float) -> float
 
 
 def _close_trend_trade(config: TradingBotConfig, trade: Trade, mark: float, reason: str) -> None:
-    PaperTradingService.close_trade(trade, Decimal(str(_trend_exit_price(config, trade.side, mark))), reason)
+    if trade.is_paper:
+        PaperTradingService.close_trade(trade, Decimal(str(_trend_exit_price(config, trade.side, mark))), reason)
+    else:
+        service = trend_live_service.management_service(config)
+        trend_live_service.close_live_trend_trade(service, trade, Decimal(str(mark)), reason)
+    _log_trend_close(config, trade, reason)
+
+
+def _log_trend_close(config: TradingBotConfig, trade: Trade, reason: str) -> None:
     create_log(
         config, BotLog.Level.INFO,
-        f"Paper {trade.side} closed at {trade.exit_price} ({reason}). Net PnL {trade.realized_pnl:+.4f} USDT.",
+        f"{'Paper' if trade.is_paper else 'Live'} {trade.side} closed at {trade.exit_price} ({reason}). "
+        f"Net PnL {trade.realized_pnl:+.4f} USDT.",
         category=BotLog.Category.TRADE,
     )
     broadcast_user_update(config.user_id, "position", TradeSerializer(trade).data)
 
 
+def _manage_live_trend_trade(config: TradingBotConfig, trade: Trade, mark: float) -> bool:
+    """Reconcile a live trend trade; its stop and partial rest on Binance. True if closed."""
+    spec = spec_for_trade(trade)
+    service = trend_live_service.management_service(config)
+    result = trend_live_service.reconcile_live_trend_trade(service, trade, mark, spec)
+    if result == "closed":
+        _log_trend_close(config, trade, trade.close_reason)
+        return True
+    if result == "partial":
+        create_log(
+            config, BotLog.Level.INFO,
+            f"Live {trade.side} took {spec.partial_fraction:.0%} at {trade.take_profit_1} (+{spec.partial_r:g}R); "
+            f"exchange stop moved to entry {trade.entry_price}.",
+            category=BotLog.Category.TRADE,
+        )
+    broadcast_user_update(config.user_id, "position", TradeSerializer(trade).data)
+    return False
+
+
 def _manage_trend_trade(config: TradingBotConfig, trade: Trade, mark: float) -> bool:
     """Apply the fixed stop and the one-time partial take profit. True if closed."""
+    if not trade.is_paper:
+        return _manage_live_trend_trade(config, trade, mark)
     spec = spec_for_trade(trade)
     if trend_stop_hit(trade.side, mark, float(trade.stop_loss)):
         _close_trend_trade(config, trade, mark, "Breakeven stop" if trade.tp1_hit else "Stop loss")
@@ -857,9 +888,7 @@ def _manage_trend_trade(config: TradingBotConfig, trade: Trade, mark: float) -> 
 
 
 def _open_trend_trade(config: TradingBotConfig, spec, side: str, state, mark: float) -> None:
-    if config.live_mode_requested:
-        create_log(config, BotLog.Level.WARNING, f"{spec.label} mode is paper only. Live entry skipped.")
-        return
+    live = trend_live_service.wants_live(config)
     if (side == "LONG" and not config.enable_long) or (side == "SHORT" and not config.enable_short):
         return
     if daily_loss_reached(config):
@@ -874,8 +903,17 @@ def _open_trend_trade(config: TradingBotConfig, spec, side: str, state, mark: fl
         return
     price = float(executable_entry_price(config.symbol, side, mark))
     stop = state.initial_stop(side)
+    service = None
+    balance = float(config.paper_balance)
+    if live:
+        try:
+            service = trend_live_service.entry_service(config)
+        except trend_live_service.LiveTradingDisabled as exc:
+            create_log(config, BotLog.Level.WARNING, f"{spec.label} live {side} skipped: {exc}.")
+            return
+        balance = float(service.client.account_balance())
     plan = trend_plan(
-        side, price, stop, float(config.paper_balance), float(config.risk_per_trade_percent),
+        side, price, stop, balance, float(config.risk_per_trade_percent),
         int(config.leverage), spec.partial_r,
         float(config.position_margin_usdt) if config.position_margin_usdt else None,
     )
@@ -887,16 +925,24 @@ def _open_trend_trade(config: TradingBotConfig, spec, side: str, state, mark: fl
         f"{spec.label} {side}: {spec.interval} close {state.close:.6f} broke the {spec.entry_channel}-candle "
         f"{'high' if side == 'LONG' else 'low'} {channel:.6f}; stop {spec.stop_atr:g} ATR ({state.atr:.6f})"
     )
-    trade = PaperTradingService.open_trade(
-        config.user, config, side, price, plan, reason, [spec.tag], int(config.leverage),
-    )
+    if service is not None:
+        try:
+            trade = trend_live_service.open_live_trend_trade(service, side, price, plan, spec, reason)
+        except (ExistingExchangePosition, ValueError) as exc:
+            create_log(config, BotLog.Level.INFO, f"{spec.label} live {side} skipped: {exc}")
+            return
+        price = float(trade.entry_price)
+    else:
+        trade = PaperTradingService.open_trade(
+            config.user, config, side, price, plan, reason, [spec.tag], int(config.leverage),
+        )
     target_note = (
         f"take {spec.partial_fraction:.0%} at {plan.take_profit_1:.6f} (+{spec.partial_r:g}R) then stop to entry"
         if spec.partial_r else "no take profit"
     )
     create_log(
         config, BotLog.Level.INFO,
-        f"Paper {side} opened at {price:.6f} ({spec.label}), stop {stop:.6f}, risk {plan.risk_amount:.2f} USDT, "
+        f"{'Live' if service is not None else 'Paper'} {side} opened at {price:.6f} ({spec.label}), stop {stop:.6f}, risk {plan.risk_amount:.2f} USDT, "
         f"{target_note}; exit on the {spec.exit_channel}-candle channel.",
         category=BotLog.Category.TRADE,
     )
@@ -911,8 +957,8 @@ def process_trend_config(config: TradingBotConfig, now_ms: int | None = None) ->
     the config's current mode.
     """
     open_trade = Trade.objects.filter(user=config.user, symbol=config.symbol, status=Trade.Status.OPEN).first()
-    if open_trade is not None and (spec_for_trade(open_trade) is None or not open_trade.is_paper):
-        return  # a classic or live trade keeps its own management
+    if open_trade is not None and spec_for_trade(open_trade) is None:
+        return  # a classic trade keeps its own management
     spec = spec_for_trade(open_trade) if open_trade is not None else TREND_SPECS.get(config.strategy_mode)
     if spec is None:
         return

@@ -137,16 +137,18 @@ def test_paper_entry_on_fresh_breakout_once_per_candle():
 
 
 @pytest.mark.django_db
-def test_no_entry_for_stale_candle_classic_mode_or_live_request():
+def test_no_entry_for_stale_candle_or_classic_mode():
     user = get_user_model().objects.create_user("dc-skip")
     candles = flat_then(102)
     config = TradingBotConfig.objects.create(user=user, symbol="BTCUSDT", is_running=True, strategy_mode="donchian_4h")
     _run(config, candles, now_ms=candles[-1]["close_timestamp"] + 2 * H1)
     config.strategy_mode = "classic"
     _run(config, candles)
+    assert not Trade.objects.filter(user=user).exists()
+    # Live requested while the server keeps live trading off: paper, like classic.
     config.strategy_mode, config.live_mode_requested = "donchian_4h", True
     _run(config, candles)
-    assert not Trade.objects.filter(user=user).exists()
+    assert Trade.objects.get(user=user).is_paper
 
 
 @pytest.mark.django_db
@@ -410,3 +412,168 @@ def test_startup_command_only_seeds_missing_margin(settings):
     assert chosen.position_margin_usdt == Decimal("25") and chosen.leverage == 5  # Settings value kept
     fresh = TradingBotConfig.objects.create(user=user, symbol="SOLUSDT")
     assert fresh.position_margin_usdt == Decimal("10")
+
+
+# ── Live execution ────────────────────────────────────────────────────────────
+
+
+class FakeLiveClient:
+    def __init__(self, position=Decimal("0")):
+        self.position = position
+        self.orders = []
+        self.algo = []
+        self.cancelled = 0
+
+    def position_amount(self, symbol):
+        return self.position
+
+    def cancel_all_algo_orders(self, symbol):
+        self.cancelled += 1
+        self.algo = []
+
+    def symbol_rules(self, symbol):
+        return SimpleNamespace(tick_size=Decimal("0.1"), step_size=Decimal("0.001"), min_notional=Decimal("5"))
+
+    def normalize_order(self, price, quantity, rules, skip_min_notional=False):
+        from apps.trading.services.binance_service import BinanceService
+        return BinanceService.normalize_order(price, quantity, rules, skip_min_notional)
+
+    def set_margin_type(self, symbol, margin_type):
+        pass
+
+    def set_leverage(self, symbol, leverage):
+        self.leverage = leverage
+
+    def account_balance(self):
+        return Decimal("500")
+
+    def mark_price(self, symbol):
+        return Decimal("102.2")
+
+    def place_market_order(self, symbol, side, quantity, reduce_only=False):
+        self.orders.append((side, quantity, reduce_only))
+        self.position = Decimal("0") if reduce_only else quantity
+        return {"executedQty": str(quantity), "avgPrice": "102.3"}
+
+    def place_close_algo_order(self, symbol, side, order_type, trigger, client_id, quantity=None, close_position=False, callback_rate=None):
+        self.algo.append((order_type, side, trigger, quantity, close_position))
+        return {"algoId": len(self.algo)}
+
+
+class FakeLiveService:
+    def __init__(self, config, client):
+        self.config, self.client = config, client
+        self.moved_stops = []
+
+    def close_position(self, side, quantity, price):
+        return self.client.place_market_order(self.config.symbol, "SELL" if side == "LONG" else "BUY", quantity, True)
+
+    def close_trade(self, trade, price, reason):
+        from apps.trading.services.paper_trading_service import PaperTradingService
+        self.close_position(trade.side, trade.remaining_quantity, price)
+        self.client.cancel_all_algo_orders(self.config.symbol)
+        return PaperTradingService.close_trade(trade, price, reason)
+
+    def _move_stop_loss(self, trade):
+        self.moved_stops.append(trade.stop_loss)
+
+    def _sync_close_from_fills(self, trade):
+        return None, None, None
+
+
+def _live_config(user_name, settings):
+    settings.ENABLE_LIVE_TRADING = True
+    user = get_user_model().objects.create_user(user_name, is_staff=True)
+    return TradingBotConfig.objects.create(
+        user=user, symbol="BTCUSDT", is_running=True, strategy_mode="donchian_4h",
+        live_mode_requested=True, position_margin_usdt=Decimal("10"), leverage=10,
+    )
+
+
+def _with_live(client, fn):
+    holder = {}
+
+    def service(config):
+        holder.setdefault("service", FakeLiveService(config, client))
+        return holder["service"]
+
+    with patch("apps.trading.services.trend_live_service.entry_service", side_effect=service), patch(
+        "apps.trading.services.trend_live_service.management_service", side_effect=service,
+    ):
+        fn()
+    return holder.get("service")
+
+
+@pytest.mark.django_db
+def test_live_entry_places_market_order_and_exchange_stop(settings):
+    config = _live_config("live-entry", settings)
+    client = FakeLiveClient()
+    _with_live(client, lambda: _run(config, flat_then(102), mark=102.2))
+    trade = Trade.objects.get(user=config.user)
+    assert not trade.is_paper and trade.setup_tags == [DONCHIAN_TAG]
+    assert trade.entry_price == Decimal("102.3")  # the exchange fill, not the estimate
+    # 10 USDT margin x 10 leverage -> ~100 USDT notional, floored to the lot step.
+    assert client.orders == [("BUY", Decimal("0.978"), False)]
+    assert client.leverage == 10
+    (order_type, side, trigger, _, close_position), = client.algo  # Donchian: stop only, no partial
+    assert (order_type, side, close_position) == ("STOP_MARKET", "SELL", True)
+    assert trigger <= trade.stop_loss
+
+
+@pytest.mark.django_db
+def test_live_breakout_1h_places_partial_take_profit(settings):
+    config = _live_config("live-1h", settings)
+    config.strategy_mode = "breakout_1h"
+    trade_state = SimpleNamespace(initial_stop=lambda side: 97.0, entry_high=101.0, entry_low=90.0, close=102.0, atr=2.0)
+    client = FakeLiveClient()
+    from apps.trading.tasks import _open_trend_trade
+
+    with patch("apps.trading.tasks.executable_entry_price", side_effect=lambda s, side, p: p), patch(
+        "apps.trading.tasks.broadcast_user_update"
+    ):
+        _with_live(client, lambda: _open_trend_trade(config, SPEC_1H, "LONG", trade_state, 102.2))
+    trade = Trade.objects.get(user=config.user)
+    stop, partial = client.algo
+    assert stop[0] == "STOP_MARKET" and stop[4] is True
+    assert partial[0] == "TAKE_PROFIT_MARKET" and partial[3] == Decimal("0.293")  # 30% of 0.978
+    assert float(partial[2]) == pytest.approx(float(trade.take_profit_1), abs=0.1)
+
+
+@pytest.mark.django_db
+def test_live_trade_reconciles_partial_then_exchange_stop(settings):
+    config = _live_config("live-sync", settings)
+    config.strategy_mode = "breakout_1h"
+    config.save()
+    trade = Trade.objects.create(
+        user=config.user, symbol="BTCUSDT", side="LONG", entry_price=100, quantity=1, remaining_quantity=1,
+        stop_loss=95, initial_stop_loss=95, take_profit_1=105, take_profit_2=1000, take_profit_3=1000,
+        open_reason="x", setup_tags=[LIVE_SPEC_1H.tag], is_paper=False, leverage=10,
+    )
+    client = FakeLiveClient(position=Decimal("0.7"))
+    from apps.trading.tasks import _manage_trend_trade
+
+    with patch("apps.trading.tasks.broadcast_user_update"):
+        service = _with_live(client, lambda: _manage_trend_trade(config, trade, 105.5))
+    trade.refresh_from_db()
+    assert trade.tp1_hit and trade.stop_loss == trade.entry_price and trade.remaining_quantity == Decimal("0.7")
+    assert service.moved_stops == [Decimal("100")]
+    assert trade.realized_pnl > 0
+
+    client.position = Decimal("0")  # the exchange stop at entry closed the rest
+    with patch("apps.trading.tasks.broadcast_user_update"), patch(
+        "apps.trading.services.paper_trading_service.refresh_replay_candles"
+    ), patch("apps.trading.services.paper_trading_service.send_trade_replay_export"):
+        _with_live(client, lambda: _manage_trend_trade(config, trade, 100.0))
+    trade.refresh_from_db()
+    assert trade.status == Trade.Status.CLOSED and trade.close_reason == "Breakeven stop"
+
+
+@pytest.mark.django_db
+def test_live_management_never_flips_the_callers_live_switch(settings):
+    settings.ENABLE_LIVE_TRADING = True
+    from apps.trading.services import trend_live_service
+
+    config = SimpleNamespace(live_mode_requested=False, user=SimpleNamespace(binance_credential=None))
+    with patch.object(trend_live_service, "LiveTradingService", side_effect=lambda cred, cfg: cfg):
+        managed = trend_live_service.management_service(config)
+    assert managed.live_mode_requested is True and config.live_mode_requested is False

@@ -1,4 +1,4 @@
-"""Channel-breakout trend modes (paper only).
+"""Channel-breakout trend modes (paper, or live via trend_live_service).
 
 Both modes act on closed candles only, risk a fixed % of the paper balance
 from an ATR stop and exit when a close breaks the opposite, shorter channel.

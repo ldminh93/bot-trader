@@ -654,8 +654,8 @@ export function SettingsConsole() {
               <Field label="Strategy">
                 <select className={inputClass} value={config.strategy_mode ?? "classic"} onChange={(event) => setConfig({ ...config, strategy_mode: event.target.value as BotConfig["strategy_mode"] })}>
                   <option value="classic">Classic MA signal</option>
-                  <option value="breakout_1h">Breakout 1h · 4h trend · 30% at 1R (paper only)</option>
-                  <option value="donchian_4h">Donchian 4h trend (paper only)</option>
+                  <option value="breakout_1h">Breakout 1h · 4h trend · 30% at 1R</option>
+                  <option value="donchian_4h">Donchian 4h trend</option>
                 </select>
               </Field>
               <Field label="Signal timeframe">
