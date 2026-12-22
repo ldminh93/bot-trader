@@ -42,7 +42,9 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    command: celery -A config worker -l info
+    # Wait until the backend has applied every migration, so the worker never
+    # queries columns that a new release adds.
+    command: sh -c "until python manage.py migrate --check >/dev/null 2>&1; do echo waiting for migrations; sleep 3; done && celery -A config worker -l info"
     env_file: .env
     restart: unless-stopped
     depends_on:
@@ -62,7 +64,7 @@ services:
     # interval (cleanup-old-snapshots) then needs 24h of uninterrupted
     # uptime to ever fire once, and never does if redeploys happen more
     # often than that.
-    command: celery -A config beat -l info --schedule=/app/celerybeat-data/celerybeat-schedule
+    command: sh -c "until python manage.py migrate --check >/dev/null 2>&1; do echo waiting for migrations; sleep 3; done && celery -A config beat -l info --schedule=/app/celerybeat-data/celerybeat-schedule"
     env_file: .env
     restart: unless-stopped
     volumes:
@@ -77,10 +79,12 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    command: python manage.py stream_market_prices
+    command: sh -c "until python manage.py migrate --check >/dev/null 2>&1; do echo waiting for migrations; sleep 3; done && python manage.py stream_market_prices"
     env_file: .env
     restart: on-failure
     depends_on:
+      postgres:
+        condition: service_healthy
       redis:
         condition: service_healthy
 
