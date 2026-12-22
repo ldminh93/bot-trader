@@ -220,20 +220,18 @@ def test_streamed_update_only_checks_the_fixed_stop(settings):
 
 
 @pytest.mark.django_db
-def test_run_active_bots_routes_donchian_configs(settings):
+def test_run_active_bots_routes_trend_configs(settings):
     settings.TRADING_FIXED_SYMBOLS = ()
     user = get_user_model().objects.create_user("dc-route")
     TradingBotConfig.objects.create(user=user, symbol="BTCUSDT", is_running=True, strategy_mode="donchian_4h")
-    TradingBotConfig.objects.create(user=user, symbol="SOLUSDT", is_running=True)
+    TradingBotConfig.objects.create(user=user, symbol="SOLUSDT", is_running=True, strategy_mode="breakout_1h")
     with (
         patch("apps.trading.tasks.redis_client") as redis,
-        patch("apps.trading.tasks.process_trend_config") as donchian,
-        patch("apps.trading.tasks.process_config") as classic,
+        patch("apps.trading.tasks.process_trend_config") as process_trend,
     ):
         redis.set.return_value = True
         run_active_bots()
-    assert [c.args[0].symbol for c in donchian.call_args_list] == ["BTCUSDT"]
-    assert [c.args[0].symbol for c in classic.call_args_list] == ["SOLUSDT"]
+    assert {c.args[0].symbol for c in process_trend.call_args_list} == {"BTCUSDT", "SOLUSDT"}
 
 
 @pytest.mark.django_db
@@ -253,7 +251,7 @@ def test_backtest_view_runs_donchian_without_touching_config():
     assert response.status_code == 200 and run.call_args.kwargs["days"] == 730
     assert bad.status_code == 400
     config.refresh_from_db()
-    assert config.strategy_mode == "classic"
+    assert config.strategy_mode == "breakout_1h"
 
 
 # --- breakout_1h -------------------------------------------------------------

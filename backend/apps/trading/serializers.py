@@ -3,12 +3,9 @@ import re
 from rest_framework import serializers
 
 from .models import (
-    AutoScannerSettings,
     BotLog,
     CoinCatalog,
-    MarketSnapshot,
     Trade,
-    TradeSnapshot,
     TradingBotConfig,
     UserDiscordAlertConfig,
 )
@@ -36,9 +33,7 @@ class TradingBotConfigSerializer(serializers.ModelSerializer):
         exclude = ("user",)
         read_only_fields = (
             "is_running",
-            "auto_registered",
             "admin_mirrored",
-            "top_mover_side",
             "created_at",
             "updated_at",
             "live_trading_available",
@@ -76,18 +71,6 @@ class TradingBotConfigSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Symbol must be a valid USDT futures pair, for example BTCUSDT")
         return normalized
 
-    def validate_timeframe_signal(self, value: str) -> str:
-        allowed = {"1m", "3m", "5m", "15m", "30m", "1h", "4h"}
-        if value not in allowed:
-            raise serializers.ValidationError(f"Signal timeframe must be one of: {', '.join(sorted(allowed))}")
-        return value
-
-    def validate_timeframe_trend(self, value: str) -> str:
-        allowed = {"15m", "30m", "1h", "4h"}
-        if value not in allowed:
-            raise serializers.ValidationError(f"Trend timeframe must be one of: {', '.join(sorted(allowed))}")
-        return value
-
     def validate_leverage(self, value: int) -> int:
         if value < 1 or value > 125:
             raise serializers.ValidationError("Leverage must be between 1x and 125x")
@@ -98,116 +81,10 @@ class TradingBotConfigSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Position margin must be greater than 0 USDT")
         return value
 
-    def validate_atr_multiplier_sl(self, value):
-        if value < 0 or value > 2:
-            raise serializers.ValidationError("SL ATR buffer must be between 0 and 2")
-        return value
-
-    def validate_atr_multiplier_tp(self, value):
-        if value < 1 or value > 6:
-            raise serializers.ValidationError("TP3 risk multiple must be between 1 and 6")
-        return value
-
     def validate_max_open_positions(self, value: int) -> int:
         if value < 1 or value > 20:
             raise serializers.ValidationError("Maximum open positions must be between 1 and 20")
         return value
-
-    def validate_max_margin_loss_percent(self, value):
-        if value < 0 or value > 100:
-            raise serializers.ValidationError("Margin loss cap must be between 0% and 100%")
-        return value
-
-    def validate_entry_score_threshold(self, value: int) -> int:
-        if value < 20 or value > 90:
-            raise serializers.ValidationError("Entry score threshold must be between 20 and 90")
-        return value
-
-    def validate_max_entry_distance_atr(self, value):
-        if value < 0.2 or value > 5:
-            raise serializers.ValidationError("Max entry distance must be between 0.2 ATR and 5 ATR")
-        return value
-
-    def validate_extended_move_lookback_candles(self, value: int) -> int:
-        if value < 0 or value > 200:
-            raise serializers.ValidationError("Extended-move lookback must be between 0 and 200 candles")
-        return value
-
-    def validate_extended_move_min_pct(self, value):
-        if value < 0 or value > 50:
-            raise serializers.ValidationError("Extended-move threshold must be between 0% and 50%")
-        return value
-
-    def validate_macro_extension_max_pct(self, value):
-        if value < 0 or value > 100:
-            raise serializers.ValidationError("MA99 extension limit must be between 0% and 100%")
-        return value
-
-    def validate_long_window_move_lookback_candles(self, value: int) -> int:
-        if value < 0 or value > 200:
-            raise serializers.ValidationError("Long-window lookback must be between 0 and 200 candles")
-        return value
-
-    def validate_long_window_move_min_pct(self, value):
-        if value < 0 or value > 50:
-            raise serializers.ValidationError("Long-window threshold must be between 0% and 50%")
-        return value
-
-    def validate_short_entry_score_threshold(self, value: int) -> int:
-        if value != 0 and (value < 20 or value > 90):
-            raise serializers.ValidationError(
-                "SHORT entry score threshold must be 0 (disabled) or between 20 and 90"
-            )
-        return value
-
-    def validate_short_extended_move_lookback_candles(self, value: int) -> int:
-        if value < 0 or value > 200:
-            raise serializers.ValidationError(
-                "SHORT extended-move lookback must be between 0 and 200 candles"
-            )
-        return value
-
-    def validate_short_extended_move_fresh_extreme_buffer_pct(self, value):
-        if value < 0 or value > 10:
-            raise serializers.ValidationError(
-                "SHORT fresh-extreme buffer must be between 0% and 10%"
-            )
-        return value
-
-    def validate_short_funding_meaningful_threshold(self, value):
-        if value < 0 or value > 0.01:
-            raise serializers.ValidationError(
-                "SHORT funding-meaningful threshold must be between 0 and 0.01 (1%)"
-            )
-        return value
-
-    def validate_short_rsi_oversold_max(self, value):
-        if value < 0 or value > 100:
-            raise serializers.ValidationError(
-                "SHORT RSI oversold max must be between 0 and 100"
-            )
-        return value
-
-
-class AutoScannerSettingsSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = AutoScannerSettings
-        fields = ("enabled", "top_n", "quote_asset", "last_synced_at")
-        read_only_fields = ("last_synced_at",)
-
-    def validate_top_n(self, value: int) -> int:
-        if value < 1 or value > 30:
-            raise serializers.ValidationError("Top N must be between 1 and 30")
-        return value
-
-    def validate_quote_asset(self, value: str) -> str:
-        return value.strip().upper()
-
-
-class MarketSnapshotSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = MarketSnapshot
-        fields = "__all__"
 
 
 class TradeSerializer(serializers.ModelSerializer):
@@ -215,12 +92,6 @@ class TradeSerializer(serializers.ModelSerializer):
         model = Trade
         fields = "__all__"
         read_only_fields = ("user", "r_multiple", "mfe_pct", "mae_pct", "mfe_r", "mae_r")
-
-
-class TradeSnapshotSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = TradeSnapshot
-        fields = "__all__"
 
 
 class BotLogSerializer(serializers.ModelSerializer):

@@ -1,29 +1,19 @@
 import type {
-  AutoScannerSettings,
-  AutoScannerSyncResult,
   BacktestResult,
   BacktestStrategy,
   BotConfig,
   BotLog,
   CoinCatalogEntry,
   CurrentUser,
-  Diagnostics,
-  DiagnosticsMode,
-  DiagnosticsWindow,
   DiscordAlertConfig,
   KillSwitchResult,
-  LevelSweep,
-  LevelSweepPopulation,
   LiveSyncHealth,
   MarketSnapshot,
-  OpportunityItem,
   PaginatedTrades,
   PauseAllResult,
   RemoveAllResult,
   ScanAllResult,
-  TopMoversResult,
   Trade,
-  TradeSnapshot,
   TradeStats,
   UserPerformanceResult,
 } from "./types";
@@ -38,9 +28,6 @@ export function clearSession() {
   if (typeof window === "undefined") return;
   localStorage.removeItem("access_token");
   localStorage.removeItem("refresh_token");
-  // Lets CurrentUserProvider drop its cached identity so a different account
-  // logging in afterwards (in the same tab, no full reload) doesn't inherit
-  // the previous account's is_staff value.
   window.dispatchEvent(new Event("auth-changed"));
 }
 
@@ -177,19 +164,12 @@ export const api = {
   pauseAllConfigs: () => request<PauseAllResult>("/bot/config/pause-all", { method: "POST" }),
   scanAllConfigs: () => request<ScanAllResult>("/bot/config/scan-all", { method: "POST" }),
   removeAllConfigs: () => request<RemoveAllResult>("/bot/config/remove-all", { method: "POST" }),
-  backtest: (symbol: string, limit = 320, strategy: BacktestStrategy = "configured", tpMultiple?: number, days?: number) =>
+  backtest: (symbol: string, strategy: BacktestStrategy = "breakout_1h", days = 365) =>
     request<BacktestResult>("/bot/backtest", {
       method: "POST",
-      body: JSON.stringify({ symbol, limit, strategy, tp_r_multiple: tpMultiple, days }),
+      body: JSON.stringify({ symbol, strategy, days }),
     }),
   snapshot: (symbol: string) => request<MarketSnapshot>(`/market/snapshot?symbol=${symbol}`),
-  opportunities: () => request<OpportunityItem[]>("/market/opportunities"),
-  topMovers: (limit = 20, quote = "USDT") =>
-    request<TopMoversResult>(`/market/top-movers?limit=${limit}&quote=${quote}`),
-  autoScannerSettings: () => request<AutoScannerSettings>("/scanner/auto-settings"),
-  saveAutoScannerSettings: (body: Partial<AutoScannerSettings>) =>
-    request<AutoScannerSettings>("/scanner/auto-settings", { method: "PUT", body: JSON.stringify(body) }),
-  syncAutoScanner: () => request<AutoScannerSyncResult>("/scanner/sync", { method: "POST" }),
   trades: (symbol?: string, date?: string, range?: { from: string; to: string }, userId?: number) => {
     const params = new URLSearchParams();
     if (symbol) params.set("symbol", symbol);
@@ -225,14 +205,8 @@ export const api = {
   },
   exportReplay: (tradeId: number) =>
     request<{ message: string }>("/trades/export-replay", { method: "POST", body: JSON.stringify({ trade_id: tradeId }) }),
-  tradeSnapshots: (tradeId: number) =>
-    request<TradeSnapshot[]>(`/trades/snapshots?trade_id=${tradeId}`),
   stats: (userId?: number) =>
     request<TradeStats>(`/trades/stats${userId ? `?user_id=${userId}` : ""}`),
-  diagnostics: (start: string, end: string, mode: DiagnosticsMode, window: DiagnosticsWindow) =>
-    request<Diagnostics>(`/diagnostics?${new URLSearchParams({ start, end, mode, window }).toString()}`),
-  levelSweep: (start: string, end: string, mode: DiagnosticsMode, window: DiagnosticsWindow, population: LevelSweepPopulation) =>
-    request<LevelSweep>(`/diagnostics/levels?${new URLSearchParams({ start, end, mode, window, population }).toString()}`),
   logs: (params?: { category?: string; level?: string; before_id?: number; limit?: number; from?: string; to?: string }) => {
     const query = new URLSearchParams();
     Object.entries(params ?? {}).forEach(([key, value]) => {

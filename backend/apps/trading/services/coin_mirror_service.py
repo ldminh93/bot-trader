@@ -41,9 +41,7 @@ def mirror_admin_coins_to_regular_users() -> dict:
     """
     admin_status: dict[str, dict] = {}
     for cfg in TradingBotConfig.objects.filter(user__is_staff=True).order_by("symbol", "-is_running"):
-        admin_status.setdefault(
-            cfg.symbol, {"is_running": cfg.is_running, "top_mover_side": cfg.top_mover_side}
-        )
+        admin_status.setdefault(cfg.symbol, {"is_running": cfg.is_running})
     admin_symbols = set(admin_status.keys())
     for symbol in admin_symbols:
         CoinCatalog.objects.get_or_create(symbol=symbol)
@@ -70,7 +68,6 @@ def mirror_admin_coins_to_regular_users() -> dict:
                     symbol=symbol,
                     admin_mirrored=True,
                     is_running=status["is_running"],
-                    top_mover_side=status["top_mover_side"],
                     **defaults,
                 )
                 _log_mirror_event(
@@ -95,26 +92,17 @@ def mirror_admin_coins_to_regular_users() -> dict:
                 target_is_running = True
                 user_skipped.append(symbol)
 
-            changed_fields = []
             if config.is_running != target_is_running:
                 config.is_running = target_is_running
-                changed_fields.append("is_running")
-            if config.top_mover_side != status["top_mover_side"]:
-                config.top_mover_side = status["top_mover_side"]
-                changed_fields.append("top_mover_side")
-            if changed_fields:
-                config.save(update_fields=changed_fields)
+                config.save(update_fields=["is_running"])
                 user_updated.append(symbol)
-                if "is_running" in changed_fields:
-                    _log_mirror_event(
-                        user,
-                        symbol,
-                        "Scanning started (mirrored from admin)."
-                        if target_is_running
-                        else "Scanning paused (mirrored from admin).",
-                    )
-                else:
-                    _log_mirror_event(user, symbol, "Top-mover side updated (mirrored from admin).")
+                _log_mirror_event(
+                    user,
+                    symbol,
+                    "Scanning started (mirrored from admin)."
+                    if target_is_running
+                    else "Scanning paused (mirrored from admin).",
+                )
         if user_updated:
             updated[user.id] = sorted(user_updated)
 

@@ -72,7 +72,6 @@ export function AnalyticsConsole() {
             </div>
             <AnalyticsBlock title="By side" rows={analytics.by_side} filterKey="side" />
             <AnalyticsBlock title="By close reason" rows={analytics.by_close_reason} filterKey="close_reason" />
-            <AnalyticsBlock title="By grade" rows={analytics.by_grade} filterKey="grade" />
             <div className="rounded-[var(--radius)] border border-[var(--line)] md:col-span-2">
               <div className="border-b border-[var(--line)] px-3 py-2 text-[10px] font-semibold uppercase tracking-[0.1em] text-[var(--muted)]">
                 Best entry hour

@@ -5,7 +5,6 @@ from django.contrib.auth import get_user_model
 from rest_framework.test import APIClient
 
 from apps.trading.models import CoinCatalog, Trade, TradingBotConfig
-from apps.trading.services.auto_scanner_service import sync_top_movers_to_scanner
 from apps.trading.services.coin_mirror_service import mirror_admin_coins_to_regular_users
 
 
@@ -107,15 +106,14 @@ def test_mirror_starts_scanning_on_a_coin_admin_has_running():
     )
     regular = get_user_model().objects.create_user("mirror-status-regular@example.com", password="secure-pass")
     TradingBotConfig.objects.create(
-        user=admin, symbol="BTCUSDT", is_running=True, top_mover_side="gainer"
+        user=admin, symbol="BTCUSDT", is_running=True
     )
-    TradingBotConfig.objects.create(user=regular, symbol="BTCUSDT", is_running=False, top_mover_side=None)
+    TradingBotConfig.objects.create(user=regular, symbol="BTCUSDT", is_running=False)
 
     result = mirror_admin_coins_to_regular_users()
 
     mirrored = TradingBotConfig.objects.get(user=regular, symbol="BTCUSDT")
     assert mirrored.is_running is True
-    assert mirrored.top_mover_side == "gainer"
     assert result["updated"] == {regular.id: ["BTCUSDT"]}
 
 
@@ -127,7 +125,7 @@ def test_mirror_pauses_scanning_when_admin_no_longer_running_it():
     regular = get_user_model().objects.create_user("mirror-pause-regular@example.com", password="secure-pass")
     TradingBotConfig.objects.create(user=admin, symbol="BTCUSDT", is_running=False)
     TradingBotConfig.objects.create(
-        user=regular, symbol="BTCUSDT", is_running=True, top_mover_side="gainer", admin_mirrored=True
+        user=regular, symbol="BTCUSDT", is_running=True, admin_mirrored=True
     )
 
     result = mirror_admin_coins_to_regular_users()
@@ -245,51 +243,3 @@ def test_regular_user_cannot_add_coin_via_api_at_all():
     assert response.status_code == 403
     assert not TradingBotConfig.objects.filter(user=regular_a, symbol="BTCUSDT").exists()
     assert not TradingBotConfig.objects.filter(user=regular_b, symbol="BTCUSDT").exists()
-
-
-@pytest.mark.django_db
-@patch("apps.trading.services.auto_scanner_service.log_scanner_event")
-@patch("apps.trading.services.auto_scanner_service.BinanceService")
-def test_admin_top_mover_sync_mirrors_to_regular_users(mock_binance_cls, mock_log):
-    admin = get_user_model().objects.create_user("sync-admin@example.com", password="secure-pass", is_staff=True)
-    regular = get_user_model().objects.create_user("sync-regular@example.com", password="secure-pass")
-    mock_binance_cls.return_value.fetch_klines.return_value = _candles()
-    mock_binance_cls.return_value.fetch_top_movers.return_value = _movers("BTCUSDT")
-
-    sync_top_movers_to_scanner(admin, top_n=1, quote_asset="USDT")
-
-    assert TradingBotConfig.objects.filter(user=regular, symbol="BTCUSDT", admin_mirrored=True).exists()
-
-
-@pytest.mark.django_db
-@patch("apps.trading.services.auto_scanner_service.log_scanner_event")
-@patch("apps.trading.services.auto_scanner_service.BinanceService")
-def test_regular_user_top_mover_sync_does_not_mirror_to_others(mock_binance_cls, mock_log):
-    regular_a = get_user_model().objects.create_user("sync-regular-a@example.com", password="secure-pass")
-    regular_b = get_user_model().objects.create_user("sync-regular-b@example.com", password="secure-pass")
-    mock_binance_cls.return_value.fetch_klines.return_value = _candles()
-    mock_binance_cls.return_value.fetch_top_movers.return_value = _movers("BTCUSDT")
-
-    sync_top_movers_to_scanner(regular_a, top_n=1, quote_asset="USDT")
-
-    assert not TradingBotConfig.objects.filter(user=regular_b, symbol="BTCUSDT").exists()
-
-
-@pytest.mark.django_db
-@patch("apps.trading.services.auto_scanner_service.log_scanner_event")
-@patch("apps.trading.services.auto_scanner_service.BinanceService")
-def test_admin_top_mover_removal_mirrors_to_regular_users(mock_binance_cls, mock_log):
-    admin = get_user_model().objects.create_user(
-        "sync-remove-admin@example.com", password="secure-pass", is_staff=True
-    )
-    regular = get_user_model().objects.create_user("sync-remove-regular@example.com", password="secure-pass")
-    mock_binance_cls.return_value.fetch_klines.return_value = _candles()
-    mock_binance_cls.return_value.fetch_top_movers.return_value = _movers("BTCUSDT")
-    sync_top_movers_to_scanner(admin, top_n=1, quote_asset="USDT")
-    assert TradingBotConfig.objects.filter(user=regular, symbol="BTCUSDT").exists()
-
-    mock_binance_cls.return_value.fetch_top_movers.return_value = _movers("ETHUSDT")
-    sync_top_movers_to_scanner(admin, top_n=1, quote_asset="USDT")
-
-    assert not TradingBotConfig.objects.filter(user=regular, symbol="BTCUSDT").exists()
-    assert TradingBotConfig.objects.filter(user=regular, symbol="ETHUSDT").exists()

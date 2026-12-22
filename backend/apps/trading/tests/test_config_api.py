@@ -16,7 +16,7 @@ def test_config_api_lists_and_adds_multiple_scanner_coins():
         user=admin,
         symbol="BTCUSDT",
         leverage=25,
-        timeframe_signal="5m",
+        strategy_mode="donchian_4h",
         is_running=True,
     )
     CoinCatalog.objects.create(symbol="ETHUSDT")
@@ -36,7 +36,7 @@ def test_config_api_lists_and_adds_multiple_scanner_coins():
     assert created.status_code == 201
     assert created.data["symbol"] == "ETHUSDT"
     assert created.data["leverage"] == 25
-    assert created.data["timeframe_signal"] == "5m"
+    assert created.data["strategy_mode"] == "donchian_4h"
     assert created.data["is_running"] is True
 
     response = client.get("/api/bot/config")
@@ -51,7 +51,7 @@ def test_config_api_adds_new_coin_paused_by_default():
         user=admin,
         symbol="BTCUSDT",
         leverage=25,
-        timeframe_signal="5m",
+        strategy_mode="donchian_4h",
         is_running=True,
     )
     CoinCatalog.objects.create(symbol="ETHUSDT")
@@ -152,24 +152,18 @@ def test_account_wide_strategy_fields_are_shared_across_coin_configs():
             "symbol": btc.symbol,
             "position_margin_usdt": "75",
             "leverage": 15,
-            "confidence_leverage_enabled": False,
-            "min_effective_leverage": 5,
-            "auto_suppress_losing_tags": False,
-            "auto_suppress_losing_symbols": True,
-            "allow_grade_d_entries": False,
+            "enable_long": False,
+            "enable_short": True,
         },
         format="json",
     )
 
     assert response.status_code == 200
     eth.refresh_from_db()
-    assert eth.allow_grade_d_entries is False
     assert eth.position_margin_usdt == 75
     assert eth.leverage == 15
-    assert eth.confidence_leverage_enabled is False
-    assert eth.min_effective_leverage == 5
-    assert eth.auto_suppress_losing_tags is False
-    assert eth.auto_suppress_losing_symbols is True
+    assert eth.enable_long is False
+    assert eth.enable_short is True
 
 
 @pytest.mark.django_db
@@ -184,7 +178,7 @@ def test_new_coin_inherits_account_wide_strategy_fields_without_explicit_copy():
         user=admin,
         symbol="BTCUSDT",
         position_margin_usdt=60,
-        auto_suppress_losing_tags=False,
+        enable_short=False,
     )
     CoinCatalog.objects.create(symbol="ETHUSDT")
     client = APIClient()
@@ -198,7 +192,7 @@ def test_new_coin_inherits_account_wide_strategy_fields_without_explicit_copy():
 
     assert response.status_code == 201
     assert response.data["position_margin_usdt"] == "60.00000000"
-    assert response.data["auto_suppress_losing_tags"] is False
+    assert response.data["enable_short"] is False
 
 
 @pytest.mark.django_db
@@ -264,7 +258,7 @@ def test_remove_all_deletes_configs_but_keeps_open_positions():
 
 
 @pytest.mark.django_db
-def test_config_api_updates_margin_loss_cap():
+def test_config_api_updates_daily_loss_cap():
     user = get_user_model().objects.create_user(
         "margin-cap@example.com",
         password="secure-pass",
@@ -275,13 +269,13 @@ def test_config_api_updates_margin_loss_cap():
 
     response = client.put(
         "/api/bot/config",
-        {"symbol": btc.symbol, "max_margin_loss_percent": "25.5"},
+        {"symbol": btc.symbol, "max_daily_loss_percent": "5.5"},
         format="json",
     )
 
     assert response.status_code == 200
     btc.refresh_from_db()
-    assert str(btc.max_margin_loss_percent) == "25.50"
+    assert str(btc.max_daily_loss_percent) == "5.50"
 
 
 @pytest.mark.django_db

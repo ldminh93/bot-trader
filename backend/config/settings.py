@@ -129,36 +129,10 @@ TRADING_MAX_SPREAD_BPS = float(os.getenv("TRADING_MAX_SPREAD_BPS", "5"))
 CELERY_BEAT_SCHEDULE = {
     "run-active-bots": {
         "task": "apps.trading.tasks.run_active_bots",
-        # 66+ scanner coins x ~7-8 Binance API calls each, every cycle, adds up
-        # fast — 10s was enough to trip Binance's per-IP request-weight ban
-        # (-1003 / HTTP 418) once bot cycles ran at their intended concurrency
-        # instead of being backed up behind a Celery queue, at that coin count.
-        # Reduced to 40 scanner coins (2026-0+9-21), so back to 10s — still
-        # lower total request volume than the 66-coin/10s config that caused
-        # the ban, but watch for -1003/418 if scanner coin count grows again.
         "schedule": 20.0,
-    },
-    "auto-register-top-movers": {
-        "task": "apps.trading.tasks.auto_register_top_movers",
-        "schedule": 900.0,
-    },
-    "cleanup-old-snapshots": {
-        "task": "apps.trading.tasks.cleanup_old_snapshots",
-        "schedule": 86400.0,  # once per day
-    },
-    "resolve-decision-outcomes": {
-        "task": "apps.trading.tasks.resolve_decision_outcomes",
-        # Grouped per symbol/interval (few kline requests per run); a Binance
-        # ban just leaves outcomes pending until the next run.
-        "schedule": 300.0,
-    },
-    "prune-signal-decisions": {
-        "task": "apps.trading.tasks.prune_signal_decisions",
-        "schedule": 86400.0,
     },
 }
 if TRADING_FIXED_SYMBOLS:
-    del CELERY_BEAT_SCHEDULE["auto-register-top-movers"]
     CELERY_BEAT_SCHEDULE["update-streamed-paper-positions"] = {
         "task": "apps.trading.tasks.update_streamed_paper_positions",
         "schedule": 1.0,

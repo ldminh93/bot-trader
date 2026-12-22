@@ -15,58 +15,42 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .models import (
-    AutoScannerSettings,
     BotLog,
     CoinCatalog,
-    MarketSnapshot,
     Trade,
-    TradeSnapshot,
     TradingBotConfig,
     UserBinanceCredential,
     UserDiscordAlertConfig,
 )
 from .serializers import (
-    AutoScannerSettingsSerializer,
     BotLogSerializer,
     CoinCatalogSerializer,
     CredentialSerializer,
     DiscordAlertConfigSerializer,
-    MarketSnapshotSerializer,
     TradeSerializer,
-    TradeSnapshotSerializer,
     TradingBotConfigSerializer,
 )
+from .services import trend_live_service
 from .services.analytics_service import build_trade_analytics
-from .services.auto_scanner_service import sync_top_movers_to_scanner
-from .services.trend_strategy_service import (
-    MAX_BACKTEST_DAYS as MAX_TREND_BACKTEST_DAYS,
-    SPECS as TREND_SPECS,
-    run_trend_backtest,
-)
-from .services.backtest_service import (
-    FLEX_1H_LIMIT_PRESET,
-    MAX_REPLAY_CANDLES,
-    REPLAY_WARMUP_CANDLES,
-    relaxed_replay_config,
-    run_backtest,
-)
 from .services.binance_service import BinanceService
 from .services.coin_mirror_service import mirror_admin_coins_to_regular_users
 from .services.credential_service import decrypt_secret, encrypt_secret
-from .services.discord_alert_service import send_discord_alert
-from .services.diagnostics_service import MODES, WINDOW_FIELDS, build_diagnostics
-from .services.level_sweep_service import POPULATIONS, build_level_sweep
-from .services.discord_alert_service import send_trade_replay_export
+from .services.discord_alert_service import send_discord_alert, send_trade_replay_export
 from .services.health_service import build_live_sync_health
-from .services.market_feed_service import MarketDataUnavailable, executable_entry_price, latest_mark_quote, paper_exit_price
-from .services.signal_service import TREND_REBOUND_MIN_MA25_SLOPE_PCT
 from .services.live_trading_service import ExistingExchangePosition, LiveTradingDisabled, LiveTradingService
-from .services.market_snapshot_service import collect_market_snapshot
-from .services.indicator_service import calculate_indicators
-from .services.opportunity_service import build_opportunity_scoreboard
+from .services.market_feed_service import MarketDataUnavailable, executable_entry_price, latest_mark_quote, paper_exit_price
 from .services.paper_trading_service import PaperTradingService
-from .services.position_sync_service import sync_master_close_to_followers
-from .services.risk_service import RiskLimitExceeded, calculate_risk_plan
+from .services.trend_strategy_service import (
+    BREAKOUT_1H_MODE,
+    MAX_BACKTEST_DAYS as MAX_TREND_BACKTEST_DAYS,
+    SPECS as TREND_SPECS,
+    TREND_KLINE_LIMIT,
+    channel_states,
+    closed_candles,
+    run_trend_backtest,
+    strategy_plan,
+    trend_biases,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -182,33 +166,14 @@ class BotConfigView(APIView):
         defaults = {}
         if source:
             copy_fields = (
-                "timeframe_signal",
-                "timeframe_trend",
+                "strategy_mode",
                 "margin_type",
                 "risk_per_trade_percent",
                 "daily_loss_limit_enabled",
                 "max_daily_loss_percent",
-                "max_margin_loss_percent",
-                "entry_score_threshold",
                 "max_open_positions",
-                "adx_min",
-                "atr_multiplier_sl",
-                "atr_multiplier_tp",
-                "use_trailing_stop",
-                "trailing_atr_multiplier",
                 "enable_long",
                 "enable_short",
-                "require_trend_alignment",
-                "require_open_interest_confirmation",
-                "require_volume_confirmation",
-                "require_confirmed_higher_tf",
-                "require_ma7_slope_confirmation",
-                "require_funding_confirmation",
-                "min_confidence_to_trade",
-                "auto_regime_enabled",
-                "use_closed_candle_confirmation",
-                "pullback_entry_enabled",
-                "max_entry_distance_atr",
                 "paper_balance",
             )
             defaults = {field: getattr(source, field) for field in copy_fields}
@@ -434,8 +399,6 @@ class BotClosePositionView(APIView):
                     Decimal(str(price)),
                     "Position synced closed from dashboard",
                 )
-        if request.user.is_staff:
-            sync_master_close_to_followers(config, trade)
         create_bot_log(
             user=request.user,
             symbol=config.symbol,
@@ -509,23 +472,29 @@ class BotManualOpenView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        spec = TREND_SPECS.get(config.strategy_mode) or TREND_SPECS[BREAKOUT_1H_MODE]
+        client = BinanceService()
         try:
-            evaluation = collect_market_snapshot(config)
-            metrics = evaluation.metrics
-            if metrics.get("source") == "mock" or metrics["price"] <= 0:
+            candles = closed_candles(client.trading_klines(config.symbol, spec.interval, spec.kline_limit))
+            state = channel_states(candles, spec)[-1] if candles else None
+            if state is None:
+                raise MarketDataUnavailable(f"Insufficient {spec.interval} candles for {config.symbol}.")
+            mark_quote = latest_mark_quote(config.symbol) if config.symbol in fixed_symbols else None
+            mark = float(mark_quote["price"]) if mark_quote else float(client.mark_price(config.symbol))
+            if mark <= 0:
                 raise MarketDataUnavailable("Binance market price is unavailable.")
-            price = executable_entry_price(config.symbol, side, metrics["price"])
+            price = float(executable_entry_price(config.symbol, side, mark))
         except MarketDataUnavailable as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
-        indicators = evaluation.indicators
+        except Exception as exc:
+            return Response({"detail": f"Binance market data unavailable: {exc}"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
-        use_live = bool(config.live_mode_requested and settings.ENABLE_LIVE_TRADING and not fixed_symbols)
+        use_live = trend_live_service.wants_live(config)
         live_service = None
         account_balance = float(config.paper_balance)
         if use_live:
-            credential = getattr(config.user, "binance_credential", None)
             try:
-                live_service = LiveTradingService(credential, config)
+                live_service = trend_live_service.entry_service(config)
             except LiveTradingDisabled as exc:
                 return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
             existing_quantity = live_service.client.position_amount(config.symbol)
@@ -534,7 +503,7 @@ class BotManualOpenView(APIView):
                     {"detail": f"{config.symbol} already has an open Binance position ({existing_quantity})."},
                     status=status.HTTP_409_CONFLICT,
                 )
-            account_balance = live_service.client.account_balance()
+            account_balance = float(live_service.client.account_balance())
 
         position_margin = float(config.position_margin_usdt) if config.position_margin_usdt is not None else None
         if position_margin is not None and position_margin > account_balance:
@@ -543,85 +512,35 @@ class BotManualOpenView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        max_margin_loss = float(config.max_margin_loss_percent)
-        try:
-            plan = calculate_risk_plan(
-                side,
-                price,
-                account_balance,
-                float(config.risk_per_trade_percent),
-                indicators.atr,
-                indicators.ma7,
-                indicators.ma25,
-                indicators.ma99,
-                position_margin,
-                config.leverage,
-                float(config.atr_multiplier_sl),
-                float(config.atr_multiplier_tp),
-                max_margin_loss,
-            )
-        except (RiskLimitExceeded, ValueError) as exc:
-            # The MA-anchored stop (nearest support/resistance) is the same
-            # structural gate the autonomous bot uses to reject its own bad
-            # setups — for a manual entry the user already decided to trade,
-            # so when there's no usable MA anchor (or it's >3x ATR away) fall
-            # back to a flat stop at the user's own configured max acceptable
-            # margin loss, rather than blocking the entry outright.
-            if max_margin_loss <= 0:
-                return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        reference_stop = price - spec.stop_atr * state.atr if side == Trade.Side.LONG else price + spec.stop_atr * state.atr
+        plan = strategy_plan(
+            spec,
+            side,
+            price,
+            reference_stop,
+            account_balance,
+            float(config.risk_per_trade_percent),
+            int(config.leverage),
+            position_margin,
+        )
+        if plan is None:
+            return Response({"detail": "Could not compute a valid ATR stop plan for this entry."}, status=status.HTTP_400_BAD_REQUEST)
+
+        if live_service is not None:
             try:
-                plan = calculate_risk_plan(
+                trade = trend_live_service.open_live_trend_trade(
+                    live_service,
                     side,
                     price,
-                    account_balance,
-                    float(config.risk_per_trade_percent),
-                    indicators.atr,
-                    indicators.ma7,
-                    indicators.ma25,
-                    indicators.ma99,
-                    position_margin,
-                    config.leverage,
-                    float(config.atr_multiplier_sl),
-                    float(config.atr_multiplier_tp),
-                    max_margin_loss,
-                    forced_stop_loss_percent=max_margin_loss,
-                )
-            except (RiskLimitExceeded, ValueError) as fallback_exc:
-                return Response({"detail": str(fallback_exc)}, status=status.HTTP_400_BAD_REQUEST)
-
-        if live_service:
-            try:
-                order = live_service.place_entry(
-                    side,
-                    plan.quantity,
-                    Decimal(str(price)),
-                    plan.stop_loss,
-                    (plan.take_profit_1, plan.take_profit_2, plan.take_profit_3),
-                    config.leverage,
+                    plan,
+                    spec,
+                    "Manual entry",
+                    reference_stop=reference_stop,
                 )
             except ExistingExchangePosition as exc:
                 return Response({"detail": str(exc)}, status=status.HTTP_409_CONFLICT)
             except Exception as exc:
                 return Response({"detail": f"Live entry failed: {exc}"}, status=status.HTTP_502_BAD_GATEWAY)
-            executed_price = float(order.get("avgPrice") or price)
-            executed_quantity = Decimal(str(order.get("executedQty") or plan.quantity))
-            trade = Trade.objects.create(
-                user=config.user,
-                symbol=config.symbol,
-                side=side,
-                entry_price=executed_price,
-                quantity=executed_quantity,
-                remaining_quantity=executed_quantity,
-                leverage=config.leverage,
-                stop_loss=Decimal(str(plan.stop_loss)),
-                initial_stop_loss=Decimal(str(plan.stop_loss)),
-                take_profit_1=Decimal(str(plan.take_profit_1)),
-                take_profit_2=Decimal(str(plan.take_profit_2)),
-                take_profit_3=Decimal(str(plan.take_profit_3)),
-                open_reason="Manual entry",
-                is_paper=False,
-                partial_entry_filled=True,
-            )
         else:
             trade = PaperTradingService.open_trade(
                 config.user,
@@ -630,6 +549,7 @@ class BotManualOpenView(APIView):
                 price,
                 plan,
                 "Manual entry",
+                [spec.tag],
                 leverage=config.leverage,
             )
 
@@ -637,7 +557,7 @@ class BotManualOpenView(APIView):
             request.user,
             config.symbol,
             BotLog.Level.INFO,
-            f"{'Live' if use_live else 'Paper'} {side} opened manually from dashboard at {price:.6f}.",
+            f"{'Live' if use_live else 'Paper'} {side} opened manually from dashboard at {price:.6f} ({spec.label}).",
             category=BotLog.Category.TRADE,
         )
         return Response(TradeSerializer(trade).data, status=status.HTTP_201_CREATED)
@@ -676,8 +596,6 @@ class BotKillSwitchView(APIView):
                         else:
                             service.client.cancel_all_algo_orders(trade.symbol)
                             PaperTradingService.close_trade(trade, price, "Kill switch synced already-closed live position")
-                    if request.user.is_staff:
-                        sync_master_close_to_followers(config, trade)
                 closed.append(trade.symbol)
             except Exception as exc:
                 errors.append({"symbol": trade.symbol, "detail": str(exc)})
@@ -699,137 +617,60 @@ class MarketSnapshotView(APIView):
     def get(self, request):
         symbol = request.query_params.get("symbol", "BTCUSDT").upper()
         config = get_config(request.user, symbol)
+        spec = TREND_SPECS.get(config.strategy_mode) or TREND_SPECS[BREAKOUT_1H_MODE]
         client = BinanceService()
-        snapshot = MarketSnapshot.objects.filter(
-            symbol=symbol,
-            timeframe=config.timeframe_signal,
-        ).first()
-        snapshot_age = 25 if symbol in settings.TRADING_FIXED_SYMBOLS else 10
-        stale_before = timezone.now() - timedelta(seconds=snapshot_age)
-        live_candles: list | None = None
-        if not snapshot or snapshot.created_at < stale_before:
-            try:
-                evaluation = collect_market_snapshot(config)
-                snapshot = evaluation.snapshot
-                live_candles = evaluation.indicators.candles
-            except MarketDataUnavailable as exc:
-                return Response({"detail": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
-        data = MarketSnapshotSerializer(snapshot).data
-        payload = data.setdefault("payload", {})
-        legacy_state_map = {
-            "UP": "CONFIRMED_UPTREND",
-            "DOWN": "CONFIRMED_DOWNTREND",
-            "SIDEWAYS": "SIDEWAY",
-        }
-        trend_state = payload.get("trend_state") or legacy_state_map.get(
-            data.get("trend"),
-            data.get("trend", "SIDEWAY"),
-        )
-        payload["trend_state"] = trend_state
-        payload["trend_1h"] = legacy_state_map.get(
-            payload.get("trend_1h"),
-            payload.get("trend_1h", "SIDEWAY"),
-        )
-        payload.setdefault("signal", "NO_TRADE")
-        payload.setdefault("long_score", 0)
-        payload.setdefault("short_score", 0)
-        payload.setdefault("risk_multiplier", 0)
-        payload.setdefault("reasons", ["Waiting for a current strategy snapshot"])
-        payload.setdefault("trend_reasons", [])
-        payload.setdefault(
-            "higher_timeframe_bias",
-            {
-                "signal_state": trend_state,
-                "higher_state": payload.get("trend_1h", "SIDEWAY"),
-                "alignment": "aligned",
-                "reasons": [],
-            },
-        )
-        payload.setdefault("regime", "MANUAL")
-        payload.setdefault("regime_label", "Manual")
-        payload.setdefault("regime_notes", [])
-        payload.setdefault("confidence_score", 0)
-        payload.setdefault("trade_grade", "D")
-        payload.setdefault("opportunity_score", 0)
-        payload.setdefault("effective_leverage", config.leverage)
-        payload.setdefault("leverage_factor", 1)
-        payload.setdefault("tp_r_multiple", float(config.atr_multiplier_tp))
-        payload.setdefault("candles", [])
-        if not payload["candles"]:
-            if live_candles is not None:
-                payload["candles"] = live_candles
-            else:
-                raw = client.fetch_klines(symbol, config.timeframe_signal, limit=300)
-                payload["candles"] = calculate_indicators(raw, period=int(config.adx_period)).candles
-        history = MarketSnapshot.objects.filter(
-            symbol=symbol,
-            timeframe=config.timeframe_signal,
-        ).order_by("-created_at")[:120]
-        data["payload"]["market_history"] = [
-            {
-                "created_at": item.created_at.isoformat(),
-                "price": float(item.price),
-                "open_interest": float(item.open_interest),
-                "funding_rate": float(item.funding_rate),
-            }
-            for item in reversed(list(history))
-        ]
-        return Response(data)
-
-
-class OpportunityScoreboardView(APIView):
-    def get(self, request):
         try:
-            return Response(build_opportunity_scoreboard(request.user))
-        except Exception:
-            logger.exception("Failed to build opportunity scoreboard for user %s", request.user.pk)
-            return Response(status=status.HTTP_503_SERVICE_UNAVAILABLE)
+            raw_candles = client.fetch_klines(symbol, spec.interval, limit=spec.kline_limit, require_real=True)
+            closed = closed_candles(raw_candles)
+            state = channel_states(closed, spec)[-1] if closed else None
+            bias_4h = None
+            btc_bias_4h = None
+            if spec.trend_filter and state is not None:
+                c4 = closed_candles(client.fetch_klines(symbol, "4h", limit=TREND_KLINE_LIMIT, require_real=True))
+                bias_4h = trend_biases(c4, [state.close_timestamp])[0]
+            if spec.btc_non_opposition and state is not None:
+                if symbol == "BTCUSDT":
+                    btc_bias_4h = bias_4h
+                else:
+                    btc_c4 = closed_candles(client.fetch_klines("BTCUSDT", "4h", limit=TREND_KLINE_LIMIT, require_real=True))
+                    btc_bias_4h = trend_biases(btc_c4, [state.close_timestamp])[0]
+        except MarketDataUnavailable as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
-
-class MarketTopMoversView(APIView):
-    permission_classes = [permissions.IsAdminUser]
-
-    def get(self, request):
-        limit = min(int(request.query_params.get("limit", 20)), 50)
-        quote_asset = request.query_params.get("quote", "USDT").upper()
-        result = BinanceService().fetch_top_movers(limit=limit, quote_asset=quote_asset)
-        return Response(result)
-
-
-class AutoScannerSettingsView(APIView):
-    permission_classes = [permissions.IsAdminUser]
-
-    def get(self, request):
-        settings_obj, _ = AutoScannerSettings.objects.get_or_create(user=request.user)
-        data = AutoScannerSettingsSerializer(settings_obj).data
-        if settings.TRADING_FIXED_SYMBOLS:
-            data["enabled"] = False
-        return Response(data)
-
-    def put(self, request):
-        settings_obj, _ = AutoScannerSettings.objects.get_or_create(user=request.user)
-        serializer = AutoScannerSettingsSerializer(settings_obj, data=request.data, partial=True)
-        serializer.is_valid(raise_exception=True)
-        if settings.TRADING_FIXED_SYMBOLS and serializer.validated_data.get("enabled"):
-            return Response(
-                {"detail": "Top-mover registration is disabled in fixed-symbol mode."},
-                status=status.HTTP_409_CONFLICT,
-            )
-        saved = serializer.save()
-        return Response(AutoScannerSettingsSerializer(saved).data)
-
-
-class AutoScannerSyncView(APIView):
-    permission_classes = [permissions.IsAdminUser]
-
-    def post(self, request):
-        if settings.TRADING_FIXED_SYMBOLS:
-            return Response(
-                {"detail": "Top-mover registration is disabled in fixed-symbol mode."},
-                status=status.HTTP_409_CONFLICT,
-            )
-        result = sync_top_movers_to_scanner(request.user)
-        return Response(result)
+        mark_quote = latest_mark_quote(symbol) if symbol in settings.TRADING_FIXED_SYMBOLS else None
+        price = float(mark_quote["price"]) if mark_quote else (float(raw_candles[-1]["close"]) if raw_candles else 0.0)
+        funding_rate = float(mark_quote.get("funding_rate", 0.0)) if mark_quote else 0.0
+        chart_candles = [
+            {
+                "timestamp": c["timestamp"],
+                "open": float(c["open"]),
+                "high": float(c["high"]),
+                "low": float(c["low"]),
+                "close": float(c["close"]),
+                "volume": float(c.get("volume", 0.0)),
+            }
+            for c in raw_candles[-200:]
+        ]
+        return Response({
+            "symbol": symbol,
+            "timeframe": spec.interval,
+            "strategy_mode": spec.mode,
+            "strategy_label": spec.label,
+            "price": str(price),
+            "atr": str(state.atr) if state else None,
+            "atr_ratio": round(state.atr_ratio, 3) if state else None,
+            "entry_high": state.entry_high if state else None,
+            "entry_low": state.entry_low if state else None,
+            "exit_high": state.exit_high if state else None,
+            "exit_low": state.exit_low if state else None,
+            "entry_channel": spec.entry_channel,
+            "exit_channel": spec.exit_channel,
+            "bias_4h": bias_4h,
+            "btc_bias_4h": btc_bias_4h,
+            "funding_rate": str(funding_rate),
+            "created_at": timezone.now().isoformat(),
+            "candles": chart_candles,
+        })
 
 
 def resolve_target_user(request):
@@ -935,18 +776,6 @@ class TradesView(APIView):
         )
 
 
-class TradeSnapshotsView(APIView):
-    def get(self, request):
-        trade_id = request.query_params.get("trade_id")
-        trade = Trade.objects.filter(id=trade_id).first()
-        if not trade:
-            return Response({"detail": "Trade not found."}, status=status.HTTP_404_NOT_FOUND)
-        if trade.user_id != request.user.id and not request.user.is_staff:
-            return Response({"detail": "Not authorized."}, status=status.HTTP_403_FORBIDDEN)
-        snapshots = trade.snapshots.order_by("created_at")
-        return Response(TradeSnapshotSerializer(snapshots, many=True).data)
-
-
 class TradeReplayExportView(APIView):
     def post(self, request):
         trade_id = request.data.get("trade_id")
@@ -1020,7 +849,7 @@ class TradeStatsView(APIView):
                 "drawdown_pct": drawdown_pct,
                 "daily": daily,
                 "analytics": build_trade_analytics(target_user, trades=trades),
-                "block_reasons": build_block_reason_stats(target_user),
+                "block_reasons": [],
             }
         )
 
@@ -1088,78 +917,12 @@ class UserPerformanceListView(APIView):
 class BacktestView(APIView):
     def post(self, request):
         config = get_config(request.user, request.data.get("symbol"))
-        strategy = request.data.get("strategy", "configured")
-        if strategy in TREND_SPECS:
-            return self._trend(request, config, strategy)
-        variants = {
-            "configured": None, "trend": False, "with_reversals": True, "ma25_reclaim": False,
-            "balanced": False, "flexible_pullback": False,
-            "long_15m": False, "two_candle_long": False, "two_candle_trend_long": False,
-            "two_candle_short": False, "two_candle_trend_short": False, "flex_1h_limit": False,
-        }
-        long_15m_setups = {
-            "long_15m": "standard", "two_candle_long": "rebound", "two_candle_trend_long": "rebound",
-            "two_candle_short": "rebound_short", "two_candle_trend_short": "rebound_short",
-        }
-        try:
-            limit = int(request.data.get("limit", 320))
-            allow_reversals = variants[strategy]
-            cost_bps = Decimal(str(request.data.get("execution_cost_bps", 2)))
-            requested_tp = request.data.get("tp_r_multiple")
-            tp_multiple = Decimal(str(requested_tp)) if requested_tp is not None else None
-            requested_end = request.data.get("end_ms")
-            end_time = int(requested_end) if requested_end is not None else None
-            if not cost_bps.is_finite() or not 0 <= cost_bps <= 100:
-                raise ValueError
-            if tp_multiple is not None and (not tp_multiple.is_finite() or not 1 <= tp_multiple <= 6):
-                raise ValueError
-            if end_time is not None and not 0 < end_time <= int(timezone.now().timestamp() * 1000):
-                raise ValueError
-            rebound_filters = None
-            if strategy in {"two_candle_trend_long", "two_candle_trend_short"}:
-                slope = Decimal(str(request.data.get("min_ma25_slope_pct", TREND_REBOUND_MIN_MA25_SLOPE_PCT)))
-                if not slope.is_finite() or not 0 <= slope <= 2:
-                    raise ValueError
-                rebound_filters = {"min_ma25_slope_pct": float(slope)}
-        except (ValueError, TypeError, KeyError, InvalidOperation):
+        strategy = request.data.get("strategy", config.strategy_mode or BREAKOUT_1H_MODE)
+        if strategy not in TREND_SPECS:
             return Response(
-                {"detail": "Check limit, strategy, historical end_ms, execution cost (0–100 bps), TP multiple (1–6) "
-                           "and MA25 slope (0–2%)."},
+                {"detail": f"Strategy must be one of: {', '.join(sorted(TREND_SPECS))}."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        if strategy in long_15m_setups and config.timeframe_signal != "15m":
-            return Response({"detail": "Switch the signal timeframe to 15m for this single-side replay."},
-                            status=status.HTTP_400_BAD_REQUEST)
-        try:
-            limit = max(180, min(limit, MAX_REPLAY_CANDLES))
-            replay_options = {}
-            if strategy in {"balanced", "flexible_pullback", "flex_1h_limit"}:
-                config = relaxed_replay_config(config, use_existing_signal=strategy == "balanced")
-            if strategy == "flex_1h_limit":
-                # Replay-only preset: MA7/MA25 pullback on 1h with a 4h trend, a
-                # resting maker entry 0.25 ATR beyond the signal close (one candle)
-                # and maker take-profits. The bot's own settings are not changed.
-                config.timeframe_signal, config.timeframe_trend = FLEX_1H_LIMIT_PRESET["timeframes"]
-                # The dashboard window is expressed in 15m candles; keep the same span on 1h.
-                limit = max(144, (limit - REPLAY_WARMUP_CANDLES) // 4 + REPLAY_WARMUP_CANDLES)
-                replay_options = FLEX_1H_LIMIT_PRESET["replay"]
-            if tp_multiple is not None:
-                config.atr_multiplier_tp = tp_multiple
-            result = run_backtest(
-                config, limit=limit, allow_reversals=allow_reversals,
-                execution_cost_bps=cost_bps, end_time=end_time,
-                ma25_reclaim=strategy in {"ma25_reclaim", "flexible_pullback", "flex_1h_limit"},
-                flexible_pullback=strategy in {"flexible_pullback", "flex_1h_limit"},
-                long_15m_setup=long_15m_setups.get(strategy),
-                rebound_filters=rebound_filters,
-                **replay_options,
-            )
-        except MarketDataUnavailable as exc:
-            return Response({"detail": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
-        return Response(result)
-
-    @staticmethod
-    def _trend(request, config, mode):
         try:
             days = int(request.data.get("days", 365))
             cost_bps = float(Decimal(str(request.data.get("execution_cost_bps", 2))))
@@ -1175,7 +938,7 @@ class BacktestView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
         try:
-            result = run_trend_backtest(config, mode, days=days, end_time=end_time, execution_cost_bps=cost_bps)
+            result = run_trend_backtest(config, strategy, days=days, end_time=end_time, execution_cost_bps=cost_bps)
         except MarketDataUnavailable as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
         return Response(result)
@@ -1210,34 +973,6 @@ class LogsView(APIView):
             limit = 200
         limit = max(1, min(limit, 1000))
         return Response(BotLogSerializer(logs.order_by("-id")[:limit], many=True).data)
-
-
-def build_block_reason_stats(user) -> list[dict]:
-    symbols = list(TradingBotConfig.objects.filter(user=user).values_list("symbol", flat=True))
-    since = timezone.now() - timedelta(days=7)
-    snapshots = MarketSnapshot.objects.filter(symbol__in=symbols, created_at__gte=since).only("payload", "symbol", "created_at")[:1000]
-    buckets: dict[str, dict] = {}
-    for snapshot in snapshots:
-        payload = snapshot.payload or {}
-        if payload.get("signal") != "NO_TRADE":
-            continue
-        for reason in payload.get("reasons", [])[:4]:
-            label = str(reason)[:120]
-            item = buckets.setdefault(label, {"reason": label, "count": 0, "symbols": set(), "last_seen": snapshot.created_at})
-            item["count"] += 1
-            item["symbols"].add(snapshot.symbol)
-            if snapshot.created_at > item["last_seen"]:
-                item["last_seen"] = snapshot.created_at
-    rows = sorted(buckets.values(), key=lambda item: item["count"], reverse=True)[:15]
-    return [
-        {
-            "reason": item["reason"],
-            "count": item["count"],
-            "symbols": sorted(item["symbols"])[:8],
-            "last_seen": item["last_seen"].isoformat(),
-        }
-        for item in rows
-    ]
 
 
 class DiscordAlertConfigView(APIView):
@@ -1355,60 +1090,3 @@ class SystemStatusView(APIView):
                 "binance_testnet": settings.BINANCE_TESTNET,
             }
         )
-
-
-class DiagnosticsView(APIView):
-    """Read-only gate/calibration/expectancy/exit-quality diagnostics for the
-    requesting user (spec 004). Never accepts a user parameter."""
-
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get(self, request):
-        params = _diagnostics_params(request, default_window="4h")
-        if isinstance(params, Response):
-            return params
-        return Response(build_diagnostics(request.user, *params))
-
-
-class LevelSweepView(APIView):
-    """Stop × target sweep over recorded decision outcomes for the requesting
-    user. Same start/end/mode/window parameters as /diagnostics, plus
-    population=all|taken."""
-
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get(self, request):
-        params = _diagnostics_params(request, default_window="24h")
-        if isinstance(params, Response):
-            return params
-        population = request.query_params.get("population", "all")
-        if population not in POPULATIONS:
-            return Response({"detail": "population must be all or taken."}, status=status.HTTP_400_BAD_REQUEST)
-        return Response(build_level_sweep(request.user, *params, population=population))
-
-
-def _diagnostics_params(request, *, default_window: str):
-    """(start, end, mode, window) from the query string, or a 400 Response."""
-    today = timezone.localdate()
-    try:
-        end = (
-            datetime.strptime(request.query_params["end"], "%Y-%m-%d").date()
-            if request.query_params.get("end")
-            else today
-        )
-        start = (
-            datetime.strptime(request.query_params["start"], "%Y-%m-%d").date()
-            if request.query_params.get("start")
-            else end - timedelta(days=30)
-        )
-    except ValueError:
-        return Response({"detail": "start/end must be YYYY-MM-DD."}, status=status.HTTP_400_BAD_REQUEST)
-    if start > end:
-        return Response({"detail": "start must not be after end."}, status=status.HTTP_400_BAD_REQUEST)
-    mode = request.query_params.get("mode", "all")
-    if mode not in MODES:
-        return Response({"detail": "mode must be paper, live or all."}, status=status.HTTP_400_BAD_REQUEST)
-    window = request.query_params.get("window", default_window)
-    if window not in WINDOW_FIELDS:
-        return Response({"detail": "window must be 1h, 4h or 24h."}, status=status.HTTP_400_BAD_REQUEST)
-    return start, end, mode, window

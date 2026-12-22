@@ -11,7 +11,6 @@ import type {
   MarketSnapshot,
   Trade,
   TradeStats,
-  TrendState,
 } from "@/lib/types";
 
 const EMPTY_STATS: TradeStats = {
@@ -36,96 +35,17 @@ const EMPTY_STATS: TradeStats = {
   block_reasons: [],
 };
 
-function normalizeTrendState(
-  value: unknown,
-  legacyTrend: unknown,
-): TrendState {
-  const validStates: TrendState[] = [
-    "SIDEWAY",
-    "EARLY_UPTREND",
-    "CONFIRMED_UPTREND",
-    "WEAK_UPTREND",
-    "EARLY_DOWNTREND",
-    "CONFIRMED_DOWNTREND",
-    "WEAK_DOWNTREND",
-  ];
-  if (typeof value === "string" && validStates.includes(value as TrendState)) {
-    return value as TrendState;
-  }
-  if (value === "UP" || legacyTrend === "UP") return "CONFIRMED_UPTREND";
-  if (value === "DOWN" || legacyTrend === "DOWN") return "CONFIRMED_DOWNTREND";
-  return "SIDEWAY";
-}
-
-function normalizeSnapshot(
-  snapshot: MarketSnapshot,
-  previous?: MarketSnapshot | null,
-): MarketSnapshot {
-  const payload = snapshot.payload ?? ({} as MarketSnapshot["payload"]);
-  const trendState = normalizeTrendState(payload.trend_state, snapshot.trend);
-  const higherState = normalizeTrendState(payload.trend_1h, payload.trend_1h);
-  const canReuseHistory = Boolean(
-    previous
-      && previous.symbol === snapshot.symbol
-      && previous.timeframe === snapshot.timeframe,
-  );
-  return {
-    ...snapshot,
-    trend: trendState,
-    payload: {
-      ...payload,
-      trend_state: trendState,
-      trend_1h: higherState,
-      signal: payload.signal ?? "NO_TRADE",
-      long_score: payload.long_score ?? 0,
-      short_score: payload.short_score ?? 0,
-      risk_multiplier: payload.risk_multiplier ?? 0,
-      reasons: payload.reasons ?? ["Waiting for a current strategy snapshot"],
-      trend_reasons: payload.trend_reasons ?? [],
-      higher_timeframe_bias: payload.higher_timeframe_bias,
-      regime: payload.regime ?? "MANUAL",
-      regime_label: payload.regime_label ?? "Manual",
-      regime_notes: payload.regime_notes ?? [],
-      confidence_score: payload.confidence_score ?? 0,
-      effective_leverage: payload.effective_leverage ?? 0,
-      leverage_factor: payload.leverage_factor ?? 1,
-      tp_r_multiple: payload.tp_r_multiple ?? 0,
-      // The WebSocket-pushed snapshot payload (see backend collect_market_snapshot)
-      // never carries `candles` — only the REST /market/snapshot response enriches
-      // it. Without this fallback, every WS push wiped the chart back to empty
-      // until the next REST poll repopulated it, causing a visible flicker.
-      candles: payload.candles
-        ?? (canReuseHistory ? previous?.payload.candles : undefined)
-        ?? [],
-      market_history: payload.market_history
-        ?? (canReuseHistory ? previous?.payload.market_history : undefined),
-    },
-  };
-}
-
 export function useDashboard(symbol: string | null) {
   const router = useRouter();
   const selectedSymbol = useRef(symbol);
   selectedSymbol.current = symbol;
   const [config, setConfig] = useState<BotConfig | null>(null);
-  const configRef = useRef<BotConfig | null>(null);
   const [snapshot, setSnapshot] = useState<MarketSnapshot | null>(null);
   const [trades, setTrades] = useState<Trade[]>([]);
   const [stats, setStats] = useState<TradeStats>(EMPTY_STATS);
   const [logs, setLogs] = useState<BotLog[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-
-  useEffect(() => {
-    configRef.current = config;
-  }, [config]);
-
-  const snapshotMatchesCurrentView = useCallback((next: MarketSnapshot, expectedConfig?: BotConfig | null) => {
-    const activeConfig = expectedConfig ?? configRef.current;
-    if (next.symbol !== selectedSymbol.current) return false;
-    return !activeConfig || next.timeframe === activeConfig.timeframe_signal;
-  }, []);
-
   const refreshingRef = useRef(false);
 
   const refresh = useCallback(async () => {
@@ -134,9 +54,6 @@ export function useDashboard(symbol: string | null) {
       router.push("/login");
       return;
     }
-    // Skip this tick if the previous poll for this symbol hasn't resolved yet —
-    // otherwise a slow backend response causes every subsequent 10s tick to fire
-    // a fresh, overlapping copy of the same requests instead of waiting.
     if (refreshingRef.current) return;
     refreshingRef.current = true;
     try {
@@ -148,22 +65,15 @@ export function useDashboard(symbol: string | null) {
       ]);
       if (selectedSymbol.current !== symbol) return;
       setConfig(nextConfig);
-      configRef.current = nextConfig;
       setTrades(nextTrades);
       setStats(nextStats);
       setLogs(nextLogs);
       try {
         const nextSnapshot = await api.snapshot(symbol);
         if (selectedSymbol.current !== symbol) return;
-        if (!snapshotMatchesCurrentView(nextSnapshot, nextConfig)) {
-          // Stale/mismatched poll for the view being displayed — keep showing the
-          // last good snapshot instead of blanking the chart; the next poll settles it.
-          return;
-        }
-        setSnapshot((current) => normalizeSnapshot(nextSnapshot, current));
+        setSnapshot(nextSnapshot);
       } catch {
-        // Transient fetch failure — keep the last good snapshot on screen rather
-        // than unmounting/remounting the chart every time a single poll blips.
+        // Keep last good snapshot on transient failure.
       }
       setError("");
     } catch (reason) {
@@ -206,15 +116,7 @@ export function useDashboard(symbol: string | null) {
       const base = getWsBaseUrl();
       socket = new WebSocket(`${base}/bot/?token=${token}`);
       socket.onmessage = (message) => {
-        const event = JSON.parse(message.data) as { event: string; payload: MarketSnapshot | Trade | BotLog };
-        if (event.event === "snapshot") {
-          const next = event.payload as MarketSnapshot;
-          if (!snapshotMatchesCurrentView(next)) return;
-          setSnapshot((current) => {
-            if (!snapshotMatchesCurrentView(next)) return current;
-            return normalizeSnapshot(next, current);
-          });
-        }
+        const event = JSON.parse(message.data) as { event: string; payload: Trade | BotLog };
         if (event.event === "position") {
           const trade = event.payload as Trade;
           if (trade.symbol !== selectedSymbol.current) return;

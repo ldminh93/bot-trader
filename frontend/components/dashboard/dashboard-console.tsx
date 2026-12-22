@@ -13,7 +13,7 @@ import { useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { AppShell } from "@/components/app-shell";
-import { FlowChart, PnlAttributionChart, PositioningChart, PriceChart, ProfitChart, WinRateSparkline } from "@/components/dashboard/market-charts";
+import { PnlAttributionChart, PriceChart, ProfitChart, WinRateSparkline } from "@/components/dashboard/market-charts";
 import { EmptyChart, Metric } from "@/components/dashboard/metric";
 import { TradeTable } from "@/components/dashboard/trade-table";
 import { Button } from "@/components/ui/button";
@@ -21,15 +21,11 @@ import { Panel, PanelHeader } from "@/components/ui/panel";
 import { useDashboard } from "@/hooks/use-dashboard";
 import { useLiveKlines } from "@/hooks/use-live-klines";
 import { api } from "@/lib/api";
-import type { BacktestResult, BacktestStrategy, BotConfig, Candle, LiveSyncHealth, OpportunityItem, TrendState } from "@/lib/types";
-import { formatCompact, formatNumber, formatPrice, pnlColor } from "@/lib/utils";
+import type { BacktestResult, BacktestStrategy, BotConfig, Candle, LiveSyncHealth } from "@/lib/types";
+import { formatNumber, formatPrice, pnlColor } from "@/lib/utils";
 
-// Stable reference: a fresh `[]` each render would re-trigger useLiveKlines' seed effect.
 const EMPTY_CANDLES: Candle[] = [];
-const SIGNAL_TIMEFRAMES =["1m", "3m", "5m", "15m", "30m", "1h", "4h"];
 const LEVERAGE_OPTIONS = [1, 3, 5, 10, 20];
-// Mirrors the backend's run-active-bots Celery Beat interval
-// (backend/config/settings.py CELERY_BEAT_SCHEDULE) — purely cosmetic.
 const BOT_CYCLE_SECONDS = 20;
 
 function TrendBadge({ value }: { value: string }) {
@@ -39,23 +35,6 @@ function TrendBadge({ value }: { value: string }) {
       ? "text-[var(--negative)] bg-[var(--negative)]/10"
       : "text-[var(--warning)] bg-[var(--warning)]/10";
   return <span className={`rounded-md px-2 py-1 text-[10px] font-bold ${styles}`}>{value}</span>;
-}
-
-function TrendStateBadge({ value = "SIDEWAY" }: { value?: TrendState }) {
-  const styles: Record<TrendState, string> = {
-    SIDEWAY: "bg-[#747d88]/15 text-[#aeb5bd]",
-    EARLY_UPTREND: "bg-[#68d9a0]/12 text-[#79d9a7]",
-    CONFIRMED_UPTREND: "bg-[var(--positive)]/15 text-[var(--positive)]",
-    WEAK_UPTREND: "bg-[#e0c75b]/15 text-[#e0c75b]",
-    EARLY_DOWNTREND: "bg-[#ff8e8e]/12 text-[#ff9898]",
-    CONFIRMED_DOWNTREND: "bg-[var(--negative)]/15 text-[var(--negative)]",
-    WEAK_DOWNTREND: "bg-[#e99a52]/15 text-[#e99a52]",
-  };
-  return (
-    <span className={`rounded-md px-2 py-1 text-[10px] font-bold ${styles[value]}`}>
-      {value.replaceAll("_", " ")}
-    </span>
-  );
 }
 
 export function DashboardConsole() {
@@ -68,30 +47,34 @@ export function DashboardConsole() {
     const urlSymbol = searchParams.get("symbol");
     if (urlSymbol) setSymbol(urlSymbol);
   }, [searchParams]);
+
   const [scannerConfigs, setScannerConfigs] = useState<BotConfig[]>([]);
   const [busy, setBusy] = useState(false);
   const [backtestResult, setBacktest] = useState<BacktestResult | null>(null);
-  const [backtestStrategy, setBacktestStrategy] = useState<BacktestStrategy>("configured");
-  const [backtestWindow, setBacktestWindow] = useState(312);
-  const [backtestTp, setBacktestTp] = useState("");
+  const [backtestStrategy, setBacktestStrategy] = useState<BacktestStrategy>("breakout_1h");
   const [backtestDays, setBacktestDays] = useState(1095);
-  const trendBacktest = backtestStrategy === "breakout_1h" || backtestStrategy === "donchian_4h";
   const [backtestError, setBacktestError] = useState("");
   const backtest = backtestResult?.assumptions.symbol === symbol ? backtestResult : null;
   const [liveSync, setLiveSync] = useState<LiveSyncHealth | null>(null);
-  const [opportunities, setOpportunities] = useState<OpportunityItem[]>([]);
   const [binanceBalance, setBinanceBalance] = useState<number | null>(null);
-  const { config, setConfig, setSnapshot, snapshot, trades, stats, logs, loading, error, refresh } = useDashboard(symbol);
-  const liveCandles = useLiveKlines(symbol, config?.timeframe_signal ?? null, snapshot?.payload.candles ?? EMPTY_CANDLES);
+  const { config, setConfig, snapshot, trades, stats, logs, loading, error, refresh } = useDashboard(symbol);
+  const activeTimeframe = config?.strategy_mode === "donchian_4h" ? "4h" : "1h";
+  const liveCandles = useLiveKlines(symbol, activeTimeframe, snapshot?.candles ?? EMPTY_CANDLES);
   const [nextCycle, setNextCycle] = useState(BOT_CYCLE_SECONDS);
   const cycleTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  useEffect(() => {
+    if (config?.strategy_mode) {
+      setBacktestStrategy(config.strategy_mode);
+    }
+  }, [config?.strategy_mode]);
 
   useEffect(() => {
     setNextCycle(BOT_CYCLE_SECONDS);
     if (cycleTimerRef.current) clearInterval(cycleTimerRef.current);
     cycleTimerRef.current = setInterval(() => setNextCycle((n) => Math.max(0, n - 1)), 1000);
     return () => { if (cycleTimerRef.current) clearInterval(cycleTimerRef.current); };
-  }, [snapshot?.id]);
+  }, [snapshot?.created_at]);
 
   const openPosition = trades.find((trade) => trade.status === "OPEN");
   const liveModeEnabled = Boolean(config?.live_mode_requested && config.live_trading_available);
@@ -116,9 +99,6 @@ export function DashboardConsole() {
     return () => window.removeEventListener("focus", refreshScannerConfigs);
   }, [refreshScannerConfigs]);
 
-  // Each poller below guards against overlap: if the backend is slow and a
-  // tick fires before the previous call for that same endpoint resolved, the
-  // new tick is skipped rather than sending a duplicate overlapping request.
   const liveSyncInFlight = useRef(false);
   const refreshLiveSync = useCallback(async () => {
     if (liveSyncInFlight.current) return;
@@ -137,27 +117,6 @@ export function DashboardConsole() {
     const timer = window.setInterval(refreshLiveSync, 20_000);
     return () => window.clearInterval(timer);
   }, [refreshLiveSync]);
-
-  const opportunitiesInFlight = useRef(false);
-  const refreshOpportunities = useCallback(async () => {
-    if (opportunitiesInFlight.current) return;
-    opportunitiesInFlight.current = true;
-    try {
-      setOpportunities(await api.opportunities());
-    } catch (error) {
-      // Keep the last-known opportunities on a transient fetch failure
-      // instead of blanking the board; it looked like "no data" otherwise.
-      console.error("Failed to refresh opportunities", error);
-    } finally {
-      opportunitiesInFlight.current = false;
-    }
-  }, []);
-
-  useEffect(() => {
-    void refreshOpportunities();
-    const timer = window.setInterval(refreshOpportunities, 20_000);
-    return () => window.clearInterval(timer);
-  }, [refreshOpportunities]);
 
   const binanceBalanceInFlight = useRef(false);
   const refreshBinanceBalance = useCallback(async () => {
@@ -184,19 +143,6 @@ export function DashboardConsole() {
     setBusy(true);
     try {
       setConfig(config.is_running ? await api.stop(symbol) : await api.start(symbol));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function changeSignalTimeframe(timeframe: string) {
-    if (!config || !symbol || timeframe === config.timeframe_signal) return;
-    setBusy(true);
-    setSnapshot(null);
-    setConfig({ ...config, timeframe_signal: timeframe });
-    try {
-      setConfig(await api.saveConfig({ symbol, timeframe_signal: timeframe }));
-      await refresh();
     } finally {
       setBusy(false);
     }
@@ -239,14 +185,10 @@ export function DashboardConsole() {
     setBusy(true);
     setBacktestError("");
     try {
-      setBacktest(await api.backtest(
-        symbol, config?.timeframe_signal === "15m" ? backtestWindow : 320, backtestStrategy,
-        backtestTp ? Number(backtestTp) : undefined,
-        trendBacktest ? backtestDays : undefined,
-      ));
-    } catch (error) {
+      setBacktest(await api.backtest(symbol, backtestStrategy, backtestDays));
+    } catch (err) {
       setBacktest(null);
-      setBacktestError(error instanceof Error ? error.message : "Backtest failed");
+      setBacktestError(err instanceof Error ? err.message : "Backtest failed");
     } finally {
       setBusy(false);
     }
@@ -269,7 +211,7 @@ export function DashboardConsole() {
       <header className="sticky top-0 z-10 border-b border-[var(--line)] bg-[var(--background)]/95 px-4 backdrop-blur md:px-6">
         <div className="flex flex-col gap-3 py-3 md:flex-row md:items-center md:justify-between">
           <div className="grid min-w-0 gap-3">
-            <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_84px_84px] gap-2 sm:grid-cols-[minmax(0,1fr)_96px_96px]">
+            <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_92px] gap-2 sm:grid-cols-[minmax(0,1fr)_104px]">
               <div className="relative min-w-0">
                 <select
                   aria-label="Trading symbol"
@@ -289,18 +231,6 @@ export function DashboardConsole() {
               </div>
               <div className="relative">
                 <select
-                  aria-label="Signal timeframe"
-                  value={config?.timeframe_signal ?? "15m"}
-                  disabled={!config || busy}
-                  onChange={(event) => void changeSignalTimeframe(event.target.value)}
-                  className="h-10 w-full appearance-none rounded-[var(--radius)] border border-[var(--line-strong)] bg-[var(--surface)] pl-3 pr-8 font-mono text-xs font-bold outline-none focus:border-[var(--accent)] disabled:opacity-50"
-                >
-                  {SIGNAL_TIMEFRAMES.map((item) => <option key={item}>{item}</option>)}
-                </select>
-                <CaretDown className="pointer-events-none absolute right-2.5 top-3 text-[var(--muted)]" size={14} />
-              </div>
-              <div className="relative">
-                <select
                   aria-label="Trade leverage"
                   value={config?.leverage ?? 10}
                   disabled={!config || busy || Boolean(openPosition)}
@@ -308,47 +238,46 @@ export function DashboardConsole() {
                   className="h-10 w-full appearance-none rounded-[var(--radius)] border border-[var(--line-strong)] bg-[var(--surface)] pl-3 pr-8 font-mono text-xs font-bold outline-none focus:border-[var(--accent)] disabled:opacity-50"
                   title={openPosition ? "Close the current position before changing leverage" : "Trade leverage"}
                 >
-                  {LEVERAGE_OPTIONS.map((item) => <option key={item} value={item}>x{item}</option>)}
+                  {Array.from(new Set([...LEVERAGE_OPTIONS, config?.leverage ?? 10]))
+                    .sort((a, b) => a - b)
+                    .map((item) => (
+                      <option key={item} value={item}>
+                        x{item}
+                      </option>
+                    ))}
                 </select>
                 <CaretDown className="pointer-events-none absolute right-2.5 top-3 text-[var(--muted)]" size={14} />
               </div>
             </div>
-            <div className="grid grid-cols-2 gap-2 md:hidden">
-              <div className="rounded-[var(--radius)] border border-[var(--line)] bg-[var(--surface)] px-3 py-2">
-                <p className="text-[9px] uppercase tracking-[0.1em] text-[var(--muted)]">Price</p>
-                <p className="mt-1 font-mono text-sm font-bold">
-                  {snapshot ? formatPrice(snapshot.price) : "-"}
-                </p>
-              </div>
-              <div className="rounded-[var(--radius)] border border-[var(--line)] bg-[var(--surface)] px-3 py-2">
-                <p className="text-[9px] uppercase tracking-[0.1em] text-[var(--muted)]">OI change</p>
-                <p className={`mt-1 font-mono text-sm font-bold ${pnlColor(snapshot?.open_interest_change_percent ?? 0)}`}>
-                  {snapshot ? `${formatNumber(snapshot.open_interest_change_percent)}%` : "-"}
-                </p>
-              </div>
-            </div>
-            <div className="hidden items-baseline gap-2 md:flex">
-              <span className="font-mono text-lg font-bold">{snapshot ? formatPrice(snapshot.price) : "-"}</span>
-              <span className={pnlColor(snapshot?.open_interest_change_percent ?? 0)}>
-                {snapshot ? `${formatNumber(snapshot.open_interest_change_percent)}% OI` : "Waiting for data"}
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+              <span className="font-mono text-base font-bold sm:text-lg">
+                {snapshot ? formatPrice(snapshot.price) : "-"}
               </span>
+              <span className="rounded-md bg-[var(--surface-raised)] px-2 py-0.5 font-mono text-[10px] font-bold text-[var(--muted)]">
+                {snapshot?.strategy_label ?? (config?.strategy_mode === "donchian_4h" ? "Donchian 4h" : "Breakout A")}
+              </span>
+              <span className="text-[var(--muted)]">
+                Funding{" "}
+                <strong className="font-mono text-[var(--text)]">
+                  {snapshot ? `${(Number(snapshot.funding_rate) * 100).toFixed(4)}%` : "-"}
+                </strong>
+              </span>
+              <span className={`font-mono text-[11px] font-bold ${liveModeEnabled ? "text-[var(--negative)]" : "text-[var(--warning)]"}`}>
+                {modeLabel}
+              </span>
+              {config?.is_running && (
+                <span className="font-mono text-[11px] text-[var(--muted)]">
+                  next {nextCycle}s
+                </span>
+              )}
             </div>
           </div>
-          <div className="flex flex-col items-stretch gap-2 sm:flex-row sm:items-center md:justify-end">
-            {config?.is_running && (
-              <span className="inline-flex items-center gap-1.5 rounded-[var(--radius)] border border-[var(--line)] bg-[var(--surface)] px-2.5 py-2 font-mono text-xs text-[var(--muted)]">
-                <span className={`size-1.5 rounded-full ${nextCycle > 0 ? "bg-[var(--muted)]" : "animate-pulse bg-[var(--positive)]"}`} />
-                {nextCycle > 0 ? `next cycle ${nextCycle}s` : "scanning…"}
-              </span>
-            )}
-            <span className="inline-flex rounded-[var(--radius)] border border-[var(--accent)]/30 bg-[var(--accent)]/10 px-2.5 py-2 text-xs font-bold text-[var(--accent)]">
-              {modeLabel}
-            </span>
+
+          <div className="flex flex-wrap items-center gap-2">
             <Button
               variant={config?.is_running ? "danger" : "primary"}
-              onClick={toggleBot}
               disabled={!config || busy}
-              className="h-10 w-full sm:w-auto"
+              onClick={toggleBot}
             >
               {config?.is_running ? <Stop size={16} weight="fill" /> : <Play size={16} weight="fill" />}
               {config?.is_running ? "Stop bot" : "Start bot"}
@@ -357,156 +286,85 @@ export function DashboardConsole() {
         </div>
       </header>
 
-      <div className="overflow-x-auto p-4 md:p-6">
+      <div className="grid gap-4 p-4 md:p-6">
         {error && (
-          <div className="mb-4 flex items-start gap-3 rounded-[var(--radius)] border border-[var(--negative)]/40 bg-[var(--negative)]/10 p-3 text-sm text-[#ff9b9b]">
-            <Warning className="mt-0.5 shrink-0" size={18} />
+          <div className="flex items-center gap-2 rounded-[var(--radius)] border border-[var(--negative)]/40 bg-[var(--negative)]/10 p-3 text-sm text-[#ff9b9b]">
+            <Warning size={18} />
             {error}
           </div>
         )}
+
         {loading ? (
-          <DashboardSkeleton />
+          <div className="grid gap-4 lg:grid-cols-2">
+            {[0, 1, 2, 3].map((item) => (
+              <div key={item} className="h-64 animate-pulse rounded-[var(--radius)] bg-[var(--surface)]" />
+            ))}
+          </div>
+        ) : !symbol ? (
+          <Panel className="p-8 text-center">
+            <p className="font-semibold">No scanner coins configured</p>
+            <p className="mt-1 text-xs text-[var(--muted)]">
+              Add coins on the Settings page to start scanning with Breakout A or Donchian 4h.
+            </p>
+          </Panel>
         ) : (
-          <div className="grid gap-4">
-            <section className="grid grid-cols-3 overflow-hidden rounded-[var(--radius)] border border-[var(--line)] bg-[var(--surface)] sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-9">
-              <Metric label={`${config?.timeframe_signal ?? "Signal"} state`} value={snapshot?.trend.replaceAll("_", " ") ?? "-"} />
-              <Metric label={`${config?.timeframe_trend ?? "1h"} state`} value={snapshot?.payload.trend_1h.replaceAll("_", " ") ?? "-"} />
-              <Metric label="Risk multiplier" value={`${formatNumber((snapshot?.payload.risk_multiplier ?? 0) * 100, 0)}%`} />
-              <Metric label="MA7" value={snapshot ? formatPrice(snapshot.ma7) : "-"} />
-              <Metric label="MA25" value={snapshot ? formatPrice(snapshot.ma25) : "-"} />
-              <Metric label="MA99" value={snapshot ? formatPrice(snapshot.ma99) : "-"} />
-              <Metric label={`ADX ${config?.adx_period ?? 14}`} value={snapshot ? formatNumber(snapshot.adx) : "-"} detail={`Min ${config?.adx_min ?? 20}`} />
-              <Metric label={`ATR ${config?.adx_period ?? 14}`} value={snapshot ? formatPrice(snapshot.atr) : "-"} />
-              <Metric
-                label="Funding"
-                value={snapshot ? `${formatNumber(Number(snapshot.funding_rate) * 100, 4)}%` : "-"}
-                tone={pnlColor(Number(snapshot?.funding_rate ?? 0))}
-              />
-            </section>
-
-            <div className="grid min-w-0 gap-4 xl:grid-cols-[minmax(0,1.65fr)_minmax(330px,0.75fr)]">
-              <Panel className="min-w-0">
-                <PanelHeader title="Price and moving averages" action={<span className="text-[10px] text-[var(--muted)] sm:text-right">{config?.timeframe_signal ?? snapshot?.timeframe ?? "-"} / draggable history</span>} />
-                <div className="h-[295px] w-full overflow-hidden sm:h-[345px]">
-                  {liveCandles.length ? (
-                    <PriceChart candles={liveCandles} position={openPosition} />
-                  ) : (
-                    <EmptyChart />
-                  )}
-                </div>
-              </Panel>
-
-              <Panel className="min-w-0">
-                <PanelHeader
-                  title="Signal engine"
-                  action={snapshot ? (
-                    <div className="flex items-center gap-2">
-                      <TrendStateBadge value={snapshot.payload.trend_state} />
-                      <TrendBadge value={snapshot.payload.signal} />
-                    </div>
-                  ) : undefined}
-                />
-                <div className="p-4">
-                  <div className="grid grid-cols-2 gap-px overflow-hidden rounded-[var(--radius)] bg-[var(--line)]">
-                    <div className="bg-[var(--background)] p-3 sm:p-4">
-                      <p className="text-[10px] uppercase tracking-[0.1em] text-[var(--muted)]">Long score</p>
-                      <p className="mt-1 font-mono text-2xl font-bold text-[var(--positive)] sm:text-3xl">{snapshot?.payload.long_score ?? 0}</p>
-                    </div>
-                    <div className="bg-[var(--background)] p-3 sm:p-4">
-                      <p className="text-[10px] uppercase tracking-[0.1em] text-[var(--muted)]">Short score</p>
-                      <p className="mt-1 font-mono text-2xl font-bold text-[var(--negative)] sm:text-3xl">{snapshot?.payload.short_score ?? 0}</p>
-                    </div>
-                  </div>
-                  <div className="mt-4">
-                    <p className="text-xs font-semibold">Decision factors</p>
-                    <ul className="mt-2 grid gap-2">
-                      {(snapshot?.payload.reasons ?? ["Waiting for the first bot cycle"]).map((reason) => (
-                        <li key={reason} className="flex items-start gap-2 text-xs leading-5 text-[var(--muted)]">
-                          <span className="mt-2 size-1 shrink-0 rounded-full bg-[var(--accent)]" />
-                          {reason}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                </div>
-              </Panel>
-            </div>
-
+          <>
             <Panel className="min-w-0">
               <PanelHeader
-                title="Higher-timeframe bias"
-                action={snapshot?.payload.higher_timeframe_bias ? (
-                  <span className={`rounded-md px-2 py-1 text-[10px] font-bold ${snapshot.payload.higher_timeframe_bias.alignment === "aligned" ? "bg-[var(--positive)]/15 text-[var(--positive)]" : "bg-[var(--warning)]/15 text-[var(--warning)]"}`}>
-                    {snapshot.payload.higher_timeframe_bias.alignment}
-                  </span>
-                ) : undefined}
+                title={`${symbol} · ${activeTimeframe} chart`}
+                action={
+                  <div className="flex items-center gap-2 text-xs">
+                    {snapshot?.bias_4h && (
+                      <span className="text-[var(--muted)]">
+                        4h bias <TrendBadge value={snapshot.bias_4h} />
+                      </span>
+                    )}
+                    {snapshot?.btc_bias_4h && symbol !== "BTCUSDT" && (
+                      <span className="text-[var(--muted)]">
+                        BTC 4h <TrendBadge value={snapshot.btc_bias_4h} />
+                      </span>
+                    )}
+                  </div>
+                }
               />
-              <div className="grid grid-cols-2 gap-4 p-4 md:grid-cols-4">
-                <Metric label="Signal trend" value={snapshot?.payload.higher_timeframe_bias?.signal_state.replaceAll("_", " ") ?? "-"} />
-                <Metric label={`${config?.timeframe_trend ?? "1h"} trend`} value={snapshot?.payload.higher_timeframe_bias?.higher_state.replaceAll("_", " ") ?? "-"} />
-                <Metric label="Regime" value={snapshot?.payload.regime_label ?? "-"} detail={(snapshot?.payload.regime ?? "").replaceAll("_", " ")} />
-                <Metric
-                  label="Execution profile"
-                  value={`x${snapshot?.payload.effective_leverage ?? config?.leverage ?? 0} / ${formatNumber(snapshot?.payload.tp_r_multiple ?? 0, 2)}R`}
-                  detail={`confidence ${snapshot?.payload.confidence_score ?? 0}`}
-                />
+              <div className="h-72 overflow-hidden p-2 sm:h-96">
+                {liveCandles.length ? (
+                  <PriceChart candles={liveCandles} position={openPosition} />
+                ) : (
+                  <EmptyChart label="Market candles will appear here." />
+                )}
               </div>
-              <div className="grid gap-4 border-t border-[var(--line)] p-4 md:grid-cols-2">
-                <div>
-                  <p className="text-xs font-semibold">Higher-timeframe reasons</p>
-                  <ul className="mt-2 grid gap-2">
-                    {(snapshot?.payload.higher_timeframe_bias?.reasons?.length ? snapshot.payload.higher_timeframe_bias.reasons : ["Waiting for current higher-timeframe analysis"]).map((reason) => (
-                      <li key={reason} className="flex items-start gap-2 text-xs leading-5 text-[var(--muted)]">
-                        <span className="mt-2 size-1 shrink-0 rounded-full bg-[var(--accent)]" />
-                        {reason}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-                <div>
-                  <p className="text-xs font-semibold">Regime notes</p>
-                  <ul className="mt-2 grid gap-2">
-                    {(snapshot?.payload.regime_notes?.length ? snapshot.payload.regime_notes : ["Execution profile notes will appear here."]).map((reason) => (
-                      <li key={reason} className="flex items-start gap-2 text-xs leading-5 text-[var(--muted)]">
-                        <span className="mt-2 size-1 shrink-0 rounded-full bg-[var(--accent)]" />
-                        {reason}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
+              <div className="grid grid-cols-2 border-t border-[var(--line)] sm:grid-cols-6">
+                <Metric
+                  label={`Entry high (${snapshot?.entry_channel ?? 48})`}
+                  value={snapshot?.entry_high != null ? formatPrice(snapshot.entry_high) : "-"}
+                />
+                <Metric
+                  label={`Entry low (${snapshot?.entry_channel ?? 48})`}
+                  value={snapshot?.entry_low != null ? formatPrice(snapshot.entry_low) : "-"}
+                />
+                <Metric
+                  label={`Exit high (${snapshot?.exit_channel ?? 72})`}
+                  value={snapshot?.exit_high != null ? formatPrice(snapshot.exit_high) : "-"}
+                />
+                <Metric
+                  label={`Exit low (${snapshot?.exit_channel ?? 72})`}
+                  value={snapshot?.exit_low != null ? formatPrice(snapshot.exit_low) : "-"}
+                />
+                <Metric
+                  label="ATR20"
+                  value={snapshot?.atr ? formatPrice(snapshot.atr) : "-"}
+                  detail={snapshot?.atr_ratio != null ? `${formatNumber(snapshot.atr_ratio, 2)}x mean` : undefined}
+                />
+                <Metric
+                  label="4h bias / BTC"
+                  value={`${snapshot?.bias_4h ?? "NEUTRAL"} / ${snapshot?.btc_bias_4h ?? "NEUTRAL"}`}
+                />
               </div>
             </Panel>
 
-            <div className="grid min-w-0 gap-4 lg:grid-cols-2 xl:grid-cols-[1fr_1fr_0.9fr]">
+            <div className="grid min-w-0 gap-4 xl:grid-cols-[0.95fr_1.05fr]">
               <Panel className="min-w-0">
-                <PanelHeader title="Order flow" />
-                <div className="grid grid-cols-2 border-b border-[var(--line)]">
-                  <Metric label="Delta" value={snapshot ? formatCompact(snapshot.delta) : "-"} tone={pnlColor(snapshot?.delta ?? 0)} />
-                  <Metric label="CVD" value={snapshot ? formatCompact(snapshot.cvd) : "-"} tone={pnlColor(snapshot?.cvd ?? 0)} />
-                </div>
-                <div className="h-40 overflow-hidden p-2 sm:h-48">
-                  {snapshot?.payload.candles?.length ? <FlowChart candles={snapshot.payload.candles} /> : <EmptyChart />}
-                </div>
-              </Panel>
-
-              <Panel className="min-w-0">
-                <PanelHeader title="Positioning and participation" />
-                <div className="grid grid-cols-2">
-                  <Metric label="Open interest" value={snapshot ? formatCompact(snapshot.open_interest) : "-"} detail={`${formatNumber(snapshot?.open_interest_change_percent ?? 0)}% change`} tone={pnlColor(snapshot?.open_interest_change_percent ?? 0)} />
-                  <Metric label="Volume" value={snapshot ? formatCompact(snapshot.volume) : "-"} detail={`MA20 ${formatCompact(snapshot?.volume_ma20 ?? 0)}`} />
-                  <Metric label="Top accounts L/S" value={snapshot ? formatNumber(snapshot.top_trader_account_ratio, 3) : "-"} />
-                  <Metric label="Top positions L/S" value={snapshot ? formatNumber(snapshot.top_trader_position_ratio, 3) : "-"} />
-                </div>
-                <div className="h-36 overflow-hidden border-t border-[var(--line)] p-2 sm:h-40">
-                  {snapshot?.payload.market_history?.length ? (
-                    <PositioningChart history={snapshot.payload.market_history} />
-                  ) : (
-                    <EmptyChart label="Open-interest and funding history will accumulate here." />
-                  )}
-                </div>
-              </Panel>
-
-              <Panel className="min-w-0 lg:col-span-2 xl:col-span-1">
                 <PanelHeader
                   title="Open position"
                   action={openPosition ? (
@@ -537,9 +395,13 @@ export function DashboardConsole() {
                       />
                       <Metric label="Stop loss" value={formatPrice(openPosition.stop_loss)} />
                       {openPosition.setup_tags?.includes("strategy:breakout_1h_A") ? (
-                        <Metric label="Lock trigger" value={formatPrice(openPosition.take_profit_1)} />
+                        <Metric
+                          label="Lock trigger"
+                          value={formatPrice(openPosition.take_profit_1)}
+                          detail={openPosition.profit_lock_moved ? "Locked" : "Pending"}
+                        />
                       ) : (
-                        <Metric label="TP1 / TP2" value={`${formatPrice(openPosition.take_profit_1)} / ${formatPrice(openPosition.take_profit_2)}`} />
+                        <Metric label="Exit rule" value="Opposite channel" />
                       )}
                       <Metric label="Unrealized PnL" value={`${formatNumber(openPosition.unrealized_pnl)} USDT`} tone={pnlColor(openPosition.unrealized_pnl)} />
                       <Metric
@@ -563,7 +425,7 @@ export function DashboardConsole() {
                         <p className="font-semibold">No open position</p>
                         <p className="mt-1 text-xs leading-5 text-[var(--muted)]">
                           {config?.is_running
-                            ? "The bot will wait until score, trend, risk, and entry-location rules align — or open one manually below."
+                            ? "The bot waits for a confirmed channel breakout — or open a trend-managed position manually below."
                             : "Start the bot for this symbol before opening a position manually, so it gets managed afterward."}
                         </p>
                       </div>
@@ -589,9 +451,7 @@ export function DashboardConsole() {
                   </div>
                 )}
               </Panel>
-            </div>
 
-            <div className="grid min-w-0 gap-4 xl:grid-cols-[1fr_1fr]">
               <Panel className="min-w-0">
                 <PanelHeader title="Performance" />
                 <div className="grid grid-cols-2 border-b border-[var(--line)] sm:grid-cols-4">
@@ -624,7 +484,9 @@ export function DashboardConsole() {
                   </div>
                 </div>
               </Panel>
+            </div>
 
+            <div className="grid min-w-0 gap-4 xl:grid-cols-[1fr_1fr]">
               <Panel className="min-w-0">
                 <PanelHeader title="Bot event stream" action={<Broadcast size={16} className={config?.is_running ? "text-[var(--positive)]" : "text-[var(--muted)]"} />} />
                 <div className="h-[240px] overflow-y-auto p-2 scrollbar-thin sm:h-[284px]">
@@ -638,98 +500,39 @@ export function DashboardConsole() {
                   )) : <EmptyChart label="Bot events will appear here." />}
                 </div>
               </Panel>
+
+              <Panel className="min-w-0">
+                <PanelHeader
+                  title="Live sync health"
+                  action={(
+                    <Button type="button" size="sm" variant="danger" disabled={busy} onClick={runKillSwitch}>
+                      <Stop size={15} weight="fill" />
+                      Kill switch
+                    </Button>
+                  )}
+                />
+                <div className="grid grid-cols-2 border-b border-[var(--line)] sm:grid-cols-5">
+                  <Metric label="Live checks" value={liveSync?.enabled ? "Enabled" : "Disabled"} />
+                  <Metric label="Credential" value={liveSync?.credential_ready ? "Ready" : "Not ready"} />
+                  <Metric label="Mismatches" value={String(liveSync?.mismatches ?? 0)} tone={(liveSync?.mismatches ?? 0) > 0 ? "text-[var(--negative)]" : "text-[var(--positive)]"} />
+                  <Metric label="Auto-healed" value={String(liveSync?.healed ?? 0)} />
+                  <Metric label="Symbols" value={String(liveSync?.rows.length ?? 0)} />
+                </div>
+                <div className="max-h-56 overflow-y-auto p-2 scrollbar-thin">
+                  {(liveSync?.rows.length ? liveSync.rows : []).slice(0, 12).map((row) => (
+                    <div key={row.symbol} className="grid gap-2 rounded-md px-2 py-2 text-xs hover:bg-[var(--surface-raised)] md:grid-cols-[90px_90px_90px_1fr]">
+                      <span className="font-mono font-bold">{row.symbol}</span>
+                      <span className={row.status === "mismatch" ? "font-bold text-[var(--negative)]" : row.status === "synced" || row.status === "auto_closed" ? "font-bold text-[var(--positive)]" : "text-[var(--muted)]"}>
+                        {row.status.replaceAll("_", " ")}
+                      </span>
+                      <span className="font-mono text-[var(--muted)]">ex {formatNumber(row.exchange_quantity, 5)}</span>
+                      <span className="text-[var(--muted)]">{row.detail}</span>
+                    </div>
+                  ))}
+                  {!liveSync?.rows.length && <EmptyChart label="Live sync health will appear here." />}
+                </div>
+              </Panel>
             </div>
-
-            <Panel className="min-w-0">
-              <PanelHeader
-                title="Opportunity scoreboard"
-                action={<span className="text-[10px] text-[var(--muted)]">Ranked by setup quality</span>}
-              />
-              <div className="grid gap-2 p-2">
-                {(opportunities.length ? opportunities.slice(0, 10) : []).map((item) => (
-                  <button
-                    key={item.symbol}
-                    type="button"
-                    onClick={() => setSymbol(item.symbol)}
-                    className={`rounded-md border border-[var(--line)] px-3 py-2 text-left text-xs hover:bg-[var(--surface-raised)] ${symbol === item.symbol ? "border-[var(--accent)] bg-[var(--accent)]/[0.05]" : ""}`}
-                  >
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
-                      <span className="font-mono font-bold">{item.symbol}</span>
-                      <span className={`font-bold ${gradeTone(item.grade)}`}>Grade {item.grade}</span>
-                      <span className={`font-bold ${item.signal === "LONG" ? "text-[var(--positive)]" : item.signal === "SHORT" ? "text-[var(--negative)]" : "text-[var(--muted)]"}`}>
-                        {item.signal.replaceAll("_", " ")}
-                      </span>
-                      <span className="font-mono text-[var(--muted)]">{item.score}</span>
-                      <span className={`font-bold ${item.trend.includes("UPTREND") ? "text-[var(--positive)]" : item.trend.includes("DOWNTREND") ? "text-[var(--negative)]" : "text-[var(--muted)]"}`}>
-                        {item.trend.includes("UPTREND") ? "▲" : item.trend.includes("DOWNTREND") ? "▼" : "▬"} {item.trend.replaceAll("_", " ").toLowerCase()}
-                      </span>
-                      <span className="truncate text-[var(--muted)]">
-                        {item.regime_label} / {item.alignment}{item.is_stale ? " · stale" : ""}
-                      </span>
-                    </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono">
-                      <span className="text-[var(--muted)]">Delta <span className={`font-bold ${pnlColor(item.delta)}`}>{formatCompact(item.delta)}</span></span>
-                      <span className="text-[var(--muted)]">CVD <span className={`font-bold ${pnlColor(item.cvd)}`}>{formatCompact(item.cvd)}</span></span>
-                      <span className="text-[var(--muted)]">OI <span className={`font-bold ${pnlColor(item.open_interest_change_percent)}`}>{formatCompact(item.open_interest)} ({formatNumber(item.open_interest_change_percent)}%)</span></span>
-                    </div>
-                  </button>
-                ))}
-                {!opportunities.length && <EmptyChart label="Opportunity rankings will appear after snapshots are collected." />}
-              </div>
-            </Panel>
-
-            <Panel className="min-w-0">
-              <PanelHeader
-                title="Why not trade?"
-                action={<span className="text-[10px] text-[var(--muted)]">Current blockers by scanner coin</span>}
-              />
-              <div className="grid gap-2 p-2">
-                {opportunities.filter((item) => item.signal === "NO_TRADE").slice(0, 12).map((item) => (
-                  <div key={item.symbol} className="rounded-md border border-[var(--line)] px-3 py-2 text-xs">
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
-                      <span className="font-mono font-bold">{item.symbol}</span>
-                      <span className={`font-bold ${gradeTone(item.grade)}`}>Grade {item.grade}</span>
-                    </div>
-                    <p className="mt-1 text-[var(--muted)]">{item.reasons[0] ?? "Waiting for a current snapshot"}</p>
-                  </div>
-                ))}
-                {!opportunities.some((item) => item.signal === "NO_TRADE") && (
-                  <EmptyChart label="No blocked scanner coins in the latest opportunity list." />
-                )}
-              </div>
-            </Panel>
-
-            <Panel className="min-w-0">
-              <PanelHeader
-                title="Live sync health"
-                action={(
-                  <Button type="button" size="sm" variant="danger" disabled={busy} onClick={runKillSwitch}>
-                    <Stop size={15} weight="fill" />
-                    Kill switch
-                  </Button>
-                )}
-              />
-              <div className="grid grid-cols-2 border-b border-[var(--line)] sm:grid-cols-5">
-                <Metric label="Live checks" value={liveSync?.enabled ? "Enabled" : "Disabled"} />
-                <Metric label="Credential" value={liveSync?.credential_ready ? "Ready" : "Not ready"} />
-                <Metric label="Mismatches" value={String(liveSync?.mismatches ?? 0)} tone={(liveSync?.mismatches ?? 0) > 0 ? "text-[var(--negative)]" : "text-[var(--positive)]"} />
-                <Metric label="Auto-healed" value={String(liveSync?.healed ?? 0)} />
-                <Metric label="Symbols checked" value={String(liveSync?.rows.length ?? 0)} />
-              </div>
-              <div className="max-h-72 overflow-y-auto p-2 scrollbar-thin">
-                {(liveSync?.rows.length ? liveSync.rows : []).slice(0, 12).map((row) => (
-                  <div key={row.symbol} className="grid gap-2 rounded-md px-2 py-2 text-xs hover:bg-[var(--surface-raised)] md:grid-cols-[90px_90px_90px_1fr]">
-                    <span className="font-mono font-bold">{row.symbol}</span>
-                    <span className={row.status === "mismatch" ? "font-bold text-[var(--negative)]" : row.status === "synced" || row.status === "auto_closed" ? "font-bold text-[var(--positive)]" : "text-[var(--muted)]"}>
-                      {row.status.replaceAll("_", " ")}
-                    </span>
-                    <span className="font-mono text-[var(--muted)]">ex {formatNumber(row.exchange_quantity, 5)}</span>
-                    <span className="text-[var(--muted)]">{row.detail}</span>
-                  </div>
-                ))}
-                {!liveSync?.rows.length && <EmptyChart label="Live sync health will appear here." />}
-              </div>
-            </Panel>
 
             <div className="grid min-w-0 gap-4 xl:grid-cols-[1fr_1fr]">
               <Panel className="min-w-0">
@@ -758,69 +561,24 @@ export function DashboardConsole() {
                           setBacktestError("");
                         }}
                       >
-                        <option value="configured">Bot settings</option>
-                        <option value="trend">Trend only</option>
-                        <option value="with_reversals">Include reversals</option>
-                        <option value="ma25_reclaim">MA25 trend pullback</option>
-                        <option value="balanced">Relaxed trend filters</option>
-                        <option value="flexible_pullback">MA7 or MA25 pullback</option>
-                        <option value="flex_1h_limit">MA7 or MA25 pullback · 1h · limit entry</option>
                         <option value="breakout_1h">Breakout A | 48h | 2 x 5m | Lock 0.30%</option>
                         <option value="donchian_4h">Donchian 4h trend · 55/27 · 2 ATR stop</option>
-                        <option value="long_15m" disabled={config?.timeframe_signal !== "15m"}>Standard LONG · 15m</option>
-                        <option value="two_candle_long" disabled={config?.timeframe_signal !== "15m"}>Two-candle rebound LONG · 15m</option>
-                        <option value="two_candle_trend_long" disabled={config?.timeframe_signal !== "15m"}>Two-candle rebound · rising MA25 · 15m</option>
-                        <option value="two_candle_short" disabled={config?.timeframe_signal !== "15m"}>Two-candle breakdown SHORT · 15m</option>
-                        <option value="two_candle_trend_short" disabled={config?.timeframe_signal !== "15m"}>Two-candle breakdown · falling MA25 · 15m</option>
                       </select>
-                      {trendBacktest && (
-                        <select
-                          aria-label="Backtest history"
-                          className="rounded-md border border-[var(--line)] bg-[var(--background)] px-2 py-1 text-xs"
-                          value={backtestDays}
-                          disabled={busy}
-                          onChange={(event) => {
-                            setBacktestDays(Number(event.target.value));
-                            setBacktest(null);
-                            setBacktestError("");
-                          }}
-                        >
-                          <option value={365}>1 year</option>
-                          <option value={730}>2 years</option>
-                          <option value={1095}>3 years</option>
-                        </select>
-                      )}
-                      {config?.timeframe_signal === "15m" && !trendBacktest && (
-                        <select
-                          aria-label="Backtest sample"
-                          className="rounded-md border border-[var(--line)] bg-[var(--background)] px-2 py-1 text-xs"
-                          value={backtestWindow}
-                          disabled={busy}
-                          onChange={(event) => {
-                            setBacktestWindow(Number(event.target.value));
-                            setBacktest(null);
-                            setBacktestError("");
-                          }}
-                        >
-                          <option value={312}>48 hours</option>
-                          <option value={792}>7 days</option>
-                        </select>
-                      )}
-                      {!trendBacktest && <select
-                        aria-label="Backtest base take profit"
+                      <select
+                        aria-label="Backtest history"
                         className="rounded-md border border-[var(--line)] bg-[var(--background)] px-2 py-1 text-xs"
-                        value={backtestTp}
+                        value={backtestDays}
                         disabled={busy}
                         onChange={(event) => {
-                          setBacktestTp(event.target.value);
+                          setBacktestDays(Number(event.target.value));
                           setBacktest(null);
                           setBacktestError("");
                         }}
                       >
-                        <option value="">Bot TP setting</option>
-                        <option value="2">2R base TP</option>
-                        <option value="3">3R base TP</option>
-                      </select>}
+                        <option value={365}>1 year</option>
+                        <option value={730}>2 years</option>
+                        <option value={1095}>3 years</option>
+                      </select>
                       <Button type="button" size="sm" variant="secondary" disabled={!symbol || busy} onClick={runBacktest}>
                         Run backtest
                       </Button>
@@ -849,42 +607,20 @@ export function DashboardConsole() {
                           <p className="mt-1 font-mono text-xl font-bold">{formatNumber(backtest.summary.max_closed_trade_drawdown_percent)}%</p>
                         </div>
                       </div>
-                      <div className="text-xs text-[var(--muted)]">
-                        Profit factor {backtest.summary.profit_factor === null ? "—" : formatNumber(backtest.summary.profit_factor)}
-                        {" · "}{backtest.assumptions.execution_interval} execution candles
-                      </div>
-                      {backtest.by_year && backtest.by_year.length > 0 && (
-                        <ul className="grid gap-1 text-xs text-[var(--muted)]">
+                      {backtest.by_year?.length ? (
+                        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                           {backtest.by_year.map((row) => (
-                            <li key={row.year} className="flex justify-between gap-3">
-                              <span>{row.year} · {row.trades} trades · {row.wins} wins</span>
-                              <span className={pnlColor(row.pnl)}>{formatNumber(row.pnl)} USDT</span>
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                      {!backtest.summary.trades && backtest.top_entry_blocks.length > 0 && (
-                        <ul className="grid gap-1 text-xs text-[var(--muted)]">
-                          {backtest.top_entry_blocks.map(({ reason, candles }) => (
-                            <li key={reason}>{reason} ({candles} candles)</li>
-                          ))}
-                        </ul>
-                      )}
-                      <div className="grid gap-2">
-                        {backtest.trades.slice().reverse().slice(0, 8).map((trade, index) => (
-                          <div key={`${trade.opened_at_ms}-${index}`} className="rounded-[var(--radius)] border border-[var(--line)] p-3 text-xs">
-                            <div className="flex items-center justify-between gap-3">
-                              <span className={trade.side === "LONG" ? "font-bold text-[var(--positive)]" : "font-bold text-[var(--negative)]"}>{trade.side}</span>
-                              <span className={pnlColor(trade.realized_pnl)}>{formatNumber(trade.realized_pnl)} USDT</span>
+                            <div key={row.year} className="rounded-md border border-[var(--line)] p-2 text-xs">
+                              <p className="font-mono font-bold">{row.year}</p>
+                              <p className="text-[var(--muted)]">{row.trades} trades · {row.trades ? formatNumber(row.wins / row.trades * 100) : "0"}%</p>
+                              <p className={`font-mono font-bold ${pnlColor(row.pnl)}`}>{formatNumber(row.pnl)} USDT</p>
                             </div>
-                            <p className="mt-1 text-[var(--muted)]">{trade.close_reason}</p>
-                            <p className="mt-1 text-[var(--muted)]">{trade.setup_tags.slice(0, 3).join(", ")}</p>
-                          </div>
-                        ))}
-                      </div>
+                          ))}
+                        </div>
+                      ) : null}
                     </>
                   ) : (
-                    <EmptyChart label="Run a lightweight historical replay for the selected symbol." />
+                    <EmptyChart label="Run a 1–3 year historical replay on Binance futures data." />
                   )}
                 </div>
               </Panel>
@@ -892,33 +628,11 @@ export function DashboardConsole() {
 
             <Panel className="min-w-0">
               <PanelHeader title="Recent trades" />
-              <TradeTable trades={trades} limit={8} />
+              <TradeTable trades={trades.slice(0, 12)} />
             </Panel>
-          </div>
+          </>
         )}
       </div>
     </AppShell>
-  );
-}
-
-function gradeTone(grade: string) {
-  if (grade === "A") return "text-[var(--positive)]";
-  if (grade === "B") return "text-[var(--accent)]";
-  if (grade === "C") return "text-[var(--warning)]";
-  return "text-[var(--muted)]";
-}
-
-function DashboardSkeleton() {
-  return (
-    <div className="grid gap-4">
-      <div className="h-20 animate-pulse rounded-[var(--radius)] bg-[var(--surface)]" />
-      <div className="grid gap-4 xl:grid-cols-[1.65fr_0.75fr]">
-        <div className="h-[365px] animate-pulse rounded-[var(--radius)] bg-[var(--surface)]" />
-        <div className="h-[365px] animate-pulse rounded-[var(--radius)] bg-[var(--surface)]" />
-      </div>
-      <div className="grid gap-4 md:grid-cols-3">
-        {[0, 1, 2].map((item) => <div key={item} className="h-64 animate-pulse rounded-[var(--radius)] bg-[var(--surface)]" />)}
-      </div>
-    </div>
   );
 }

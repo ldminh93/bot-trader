@@ -141,6 +141,16 @@ class ChannelState:
         return self.close - offset if side == "LONG" else self.close + offset
 
 
+def closed_candles(candles: list[dict]) -> list[dict]:
+    """Drop the still-forming candle at the tail when its close_timestamp is in the future."""
+    if not candles:
+        return []
+    now_ms = int(time.time() * 1000)
+    if int(candles[-1].get("close_timestamp", 0)) > now_ms:
+        return candles[:-1]
+    return candles
+
+
 def channel_states(candles: list[dict], spec: TrendSpec = SPECS[DONCHIAN_MODE]) -> list[ChannelState | None]:
     """State at every candle (all must be closed); None until enough history.
 
