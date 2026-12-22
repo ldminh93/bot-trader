@@ -7,7 +7,7 @@ breakout_1h (1h signals, win rate ~50%)
   LONG when a closed 1h candle closes above the highest high of the previous
   96 candles and the last closed 4h candle shows an uptrend (close > EMA50 >
   EMA200); SHORT mirrored. Skipped when ATR20 is below 0.85 x its 200-candle
-  mean (quiet market). Stop 2.5 x ATR20 from the signal close. 30% of the
+  mean (quiet market), on Saturday/Sunday UTC and between 00:00 and 07:59 UTC. Stop 2.5 x ATR20 from the signal close. 30% of the
   position is closed at +1R and the stop then moves to entry; the rest exits
   on a close beyond the opposite 72-candle channel.
 
@@ -50,6 +50,10 @@ class TrendSpec:
     entry_max_delay_ms: int
     # Skip breakouts when ATR20 is below this multiple of its own 200-candle mean.
     min_atr_ratio: float | None = None
+    # Skip entries whose fill (the candle after the signal) starts on a Saturday or
+    # Sunday UTC, or in one of these UTC hours: thin-liquidity false breakouts.
+    skip_weekend: bool = False
+    skip_utc_hours: tuple[int, ...] = ()
 
     @property
     def kline_limit(self) -> int:
@@ -62,6 +66,7 @@ SPECS = {
     BREAKOUT_1H_MODE: TrendSpec(
         BREAKOUT_1H_MODE, "strategy:breakout_1h", "Breakout 1h (4h trend, 30% at 1R)",
         "1h", HOUR_MS, 96, 72, 2.5, True, 1.0, 0.3, 15 * 60_000, min_atr_ratio=0.85,
+        skip_weekend=True, skip_utc_hours=tuple(range(0, 8)),
     ),
     DONCHIAN_MODE: TrendSpec(
         DONCHIAN_MODE, "strategy:donchian_4h", "Donchian 4h",
@@ -185,6 +190,10 @@ def entry_side(state: ChannelState, spec: TrendSpec = SPECS[DONCHIAN_MODE], bias
         return None
     if side and spec.min_atr_ratio and state.atr_ratio < spec.min_atr_ratio:
         return None
+    if side and (spec.skip_weekend or spec.skip_utc_hours):
+        entry_time = time.gmtime((state.close_timestamp + 1) / 1000)
+        if (spec.skip_weekend and entry_time.tm_wday >= 5) or entry_time.tm_hour in spec.skip_utc_hours:
+            return None
     return side
 
 
@@ -385,6 +394,7 @@ def run_trend_backtest(config, mode: str, *, days: int = 365, end_time: int | No
         "signal_timeframe": spec.interval, "execution_interval": "1h", "entry_channel": spec.entry_channel,
         "exit_channel": spec.exit_channel, "stop_atr": spec.stop_atr, "trend_filter": spec.trend_filter,
         "partial_r": spec.partial_r, "partial_fraction": spec.partial_fraction, "min_atr_ratio": spec.min_atr_ratio,
+        "skip_weekend": spec.skip_weekend, "skip_utc_hours": list(spec.skip_utc_hours),
         "execution_cost_bps_per_side": execution_cost_bps, "taker_fee_bps_per_side": TAKER_FEE * 10_000,
         "stop_first_on_ambiguous_candle": True,
         "sizing": (f"fixed {config.position_margin_usdt} USDT margin x{config.leverage}"

@@ -252,7 +252,12 @@ def test_backtest_view_runs_donchian_without_touching_config():
 
 from apps.trading.services.trend_strategy_service import SPECS, entry_side, trend_biases, trend_plan  # noqa: E402
 
-SPEC_1H = SPECS["breakout_1h"]
+import dataclasses  # noqa: E402
+
+LIVE_SPEC_1H = SPECS["breakout_1h"]
+# Synthetic candles start at the epoch (a Thursday 00:00 UTC); the time-of-week
+# filter has its own test, so the other tests use the spec without it.
+SPEC_1H = dataclasses.replace(LIVE_SPEC_1H, skip_weekend=False, skip_utc_hours=())
 
 
 def _trend_4h(direction, count=260):
@@ -347,6 +352,7 @@ def test_breakout_1h_entry_requires_4h_trend():
         aligned = [dict(c, timestamp=c["timestamp"] + shift, close_timestamp=c["close_timestamp"] + shift) for c in candles_4h]
         client = SimpleNamespace(trading_klines=lambda s, interval, limit, a=aligned: a if interval == "4h" else hours)
         with (
+            patch.dict("apps.trading.tasks.TREND_SPECS", {"breakout_1h": SPEC_1H}),
             patch("apps.trading.tasks.BinanceService", return_value=client),
             patch("apps.trading.tasks._trend_mark", return_value=102.1),
             patch("apps.trading.tasks.executable_entry_price", side_effect=lambda s, side, p: p),
@@ -367,7 +373,21 @@ def test_quiet_market_breakouts_are_skipped():
     loud_state, quiet_state = donchian_state(loud, SPEC_1H), donchian_state(quiet, SPEC_1H)
     assert loud_state.atr_ratio >= 0.85 and entry_side(loud_state, SPEC_1H, "LONG") == "LONG"
     assert quiet_state.atr_ratio < 0.85 and entry_side(quiet_state, SPEC_1H, "LONG") is None
-    assert SPEC_1H.exit_channel == 72 and SPEC_1H.kline_limit >= 500
+    assert LIVE_SPEC_1H.exit_channel == 72 and LIVE_SPEC_1H.kline_limit >= 500
+
+
+def test_weekend_and_asia_session_entries_are_skipped():
+    import calendar
+
+    state = donchian_state(flat_then(102, count=120, last_high=102), SPEC_1H)
+    def at(y, m, d, hour):  # state whose next candle (the fill) opens at this UTC time
+        return dataclasses.replace(state, close_timestamp=calendar.timegm((y, m, d, hour, 0, 0)) * 1000 - 1)
+    assert entry_side(at(2026, 12, 23, 12), LIVE_SPEC_1H, "LONG") == "LONG"   # Wednesday 12:00
+    assert entry_side(at(2026, 12, 23, 8), LIVE_SPEC_1H, "LONG") == "LONG"    # Wednesday 08:00
+    assert entry_side(at(2026, 12, 23, 7), LIVE_SPEC_1H, "LONG") is None      # Asia session
+    assert entry_side(at(2026, 12, 26, 15), LIVE_SPEC_1H, "LONG") is None     # Saturday
+    assert entry_side(at(2026, 12, 27, 15), LIVE_SPEC_1H, "LONG") is None     # Sunday
+    assert entry_side(at(2026, 12, 26, 15), SPECS["donchian_4h"]) == "LONG"   # 4h mode unchanged
 
 
 def test_fixed_margin_sizes_by_notional():
