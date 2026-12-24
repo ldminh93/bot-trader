@@ -5,8 +5,8 @@ from an ATR stop and exit when a close breaks the opposite, shorter channel.
 
 breakout_1h (1h signals, 5m confirmation)
   LONG when a closed 1h candle closes at least 0.15 ATR20 above the highest high of the previous
-  48 candles, both final 5m closes clear that high, the last closed 4h candle shows an uptrend (close > EMA50 >
-  EMA200) and BTC's 4h trend is not opposing (SHORT); SHORT mirrored. Skipped when ATR20 is below 0.85 x its
+  48 candles, both final 5m closes clear that high and BTC's 4h trend is not opposing (close < EMA50 < EMA200);
+  SHORT mirrored. The coin's own 4h trend is not checked, except for BTC, where it is the BTC trend. Skipped when ATR20 is below 0.85 x its
   200-candle mean (quiet market), on Saturday/Sunday UTC and between 00:00 and 07:59 UTC.
   A uses 1.2 times the distance from fill to the original 2.5 ATR stop (minimum 2.2% of entry), sized
   to constant dollar risk (3.4% of base notional, capped at 1.5x base notional).
@@ -80,7 +80,7 @@ BREAKOUT_1H_MODE = "breakout_1h"
 SPECS = {
     BREAKOUT_1H_MODE: TrendSpec(
         BREAKOUT_1H_MODE, "strategy:breakout_1h_A", "Breakout A (48h, 2x5m, lock 0.30%)",
-        "1h", HOUR_MS, 48, 72, 2.5, True, None, 0.0, 15 * 60_000, min_atr_ratio=0.85,
+        "1h", HOUR_MS, 48, 72, 2.5, False, None, 0.0, 15 * 60_000, min_atr_ratio=0.85,
         skip_weekend=True, skip_utc_hours=tuple(range(0, 8)), buffer_atr=0.15, confirm_5m=2,
         stop_multiplier=1.2, min_stop_pct=2.2, arm_r=0.65, max_arm_pct=3.5, lock_pct=0.30,
         btc_non_opposition=True, funding_lock_cap_pct=0.20,
@@ -94,7 +94,7 @@ SPECS = {
 # A position retains its original exit sizing through upgrades.
 PREVIOUS_BREAKOUT = replace(
     SPECS[BREAKOUT_1H_MODE], tag="strategy:breakout_1h_v2", label="Breakout 1h (25% at 1R)",
-    entry_channel=96, partial_r=1.0, partial_fraction=0.25, stop_multiplier=1, min_stop_pct=0.0,
+    entry_channel=96, trend_filter=True, partial_r=1.0, partial_fraction=0.25, stop_multiplier=1, min_stop_pct=0.0,
     arm_r=0, max_arm_pct=0.0, lock_pct=0,
     btc_non_opposition=False, funding_lock_cap_pct=0, risk_of_notional=0, max_same_side_unprotected=0,
 )

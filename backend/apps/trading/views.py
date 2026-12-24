@@ -629,7 +629,7 @@ class MarketSnapshotView(APIView):
                 c4 = closed_candles(client.fetch_klines(symbol, "4h", limit=TREND_KLINE_LIMIT, require_real=True))
                 bias_4h = trend_biases(c4, [state.close_timestamp])[0]
             if spec.btc_non_opposition and state is not None:
-                if symbol == "BTCUSDT":
+                if symbol == "BTCUSDT" and spec.trend_filter:
                     btc_bias_4h = bias_4h
                 else:
                     btc_c4 = closed_candles(client.fetch_klines("BTCUSDT", "4h", limit=TREND_KLINE_LIMIT, require_real=True))

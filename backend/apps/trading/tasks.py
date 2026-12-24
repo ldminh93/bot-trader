@@ -352,7 +352,7 @@ def process_trend_config(config: TradingBotConfig, now_ms: int | None = None) ->
     fresh = now_ms - state.close_timestamp <= spec.entry_max_delay_ms
     side = trend_entry_side(state, spec, bias)
     if open_trade is None and side and fresh and config.is_running:
-        if spec.btc_non_opposition and config.symbol != "BTCUSDT":
+        if spec.btc_non_opposition:
             btc_4h = closed_candles(client.trading_klines("BTCUSDT", "4h", TREND_KLINE_LIMIT))
             if btc_opposes(side, trend_biases(btc_4h, [state.close_timestamp])[0]):
                 side = None

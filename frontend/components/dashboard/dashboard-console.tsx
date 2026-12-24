@@ -338,7 +338,7 @@ export function DashboardConsole() {
                         4h bias <TrendBadge value={snapshot.bias_4h} />
                       </span>
                     )}
-                    {snapshot?.btc_bias_4h && symbol !== "BTCUSDT" && (
+                    {snapshot?.btc_bias_4h && (
                       <span className="text-[var(--muted)]">
                         BTC 4h <TrendBadge value={snapshot.btc_bias_4h} />
                       </span>
@@ -376,8 +376,8 @@ export function DashboardConsole() {
                   detail={snapshot?.atr_ratio != null ? `${formatNumber(snapshot.atr_ratio, 2)}x mean` : undefined}
                 />
                 <Metric
-                  label="4h bias / BTC"
-                  value={`${snapshot?.bias_4h ?? "NEUTRAL"} / ${snapshot?.btc_bias_4h ?? "NEUTRAL"}`}
+                  label="BTC 4h trend"
+                  value={snapshot?.btc_bias_4h ?? "NEUTRAL"}
                 />
               </div>
             </Panel>

@@ -271,14 +271,17 @@ def _trend_4h(direction, count=260):
     return [bar(i, 1000 + step * i + 1, 1000 + step * i - 1, 1000 + step * i) for i in range(count)]
 
 
-def test_4h_trend_filter_gates_1h_breakouts():
+def test_only_btc_4h_trend_gates_1h_breakouts():
     up, down = _trend_4h("LONG"), _trend_4h("SHORT")
     at = up[-1]["close_timestamp"]
     assert trend_biases(up, [at]) == ["LONG"] and trend_biases(down, [at]) == ["SHORT"]
     assert trend_biases(up[:150], [at]) == [None]  # not enough history for EMA200
     state = donchian_state(flat_then(102, count=120, last_high=102), SPEC_1H)
     assert entry_side(state, SPEC_1H, "LONG") == "LONG"
-    assert entry_side(state, SPEC_1H, "SHORT") is None and entry_side(state, SPEC_1H, None) is None
+    # The coin's own 4h trend no longer matters; an opposing BTC trend still blocks.
+    assert entry_side(state, SPEC_1H, "SHORT") == "LONG" and entry_side(state, SPEC_1H, None) == "LONG"
+    assert entry_side(state, SPEC_1H, btc_bias="SHORT") is None
+    assert not LIVE_SPEC_1H.trend_filter and PREVIOUS_BREAKOUT.trend_filter and LEGACY_BREAKOUT.trend_filter
     assert state.initial_stop("LONG") == pytest.approx(102 - 2.5 * state.atr)
 
 
@@ -366,18 +369,20 @@ def test_paper_partial_moves_stop_to_entry_then_closes_at_breakeven(settings, sp
 
 
 @pytest.mark.django_db
-def test_breakout_1h_entry_requires_4h_trend():
+@pytest.mark.parametrize("trend", ["flat", "up"])
+def test_breakout_1h_btc_entry_only_needs_a_non_opposing_4h_trend(trend):
     user = get_user_model().objects.create_user("bo-entry")
     config = TradingBotConfig.objects.create(user=user, symbol="BTCUSDT", is_running=True, strategy_mode="breakout_1h")
     hours = flat_then(102, count=120)
     hours = [dict(c, timestamp=i * H1, close_timestamp=(i + 1) * H1 - 1) for i, c in enumerate(hours)]
     end = hours[-1]["close_timestamp"]
     flat_4h = [bar(i, 101, 99, 100) for i in range(260)]
-    up_4h = _trend_4h("LONG")
+    allowed_4h = flat_4h if trend == "flat" else _trend_4h("LONG")
+    down_4h = _trend_4h("SHORT")
     five = [bar(k, 102, 101, 102, span=300_000) for k in (1438, 1439, 1440)]
     for candles_4h, confirmation, expected in (
-        (flat_4h, five, 0), (up_4h, five[1:], 0),
-        (up_4h, [dict(five[0], close=101), *five[1:]], 0), (up_4h, five, 1)
+        (down_4h, five, 0), (allowed_4h, five[1:], 0),
+        (allowed_4h, [dict(five[0], close=101), *five[1:]], 0), (allowed_4h, five, 1)
     ):
         # align the 4h history so it ends with the 1h signal candle
         shift = end - candles_4h[-1]["close_timestamp"]
@@ -765,7 +770,7 @@ def test_btc_4h_non_opposition_blocks_opposing_altcoin_but_allows_neutral_btc():
         shift = end - candles_4h[-1]["close_timestamp"]
         return [dict(c, timestamp=c["timestamp"] + shift, close_timestamp=c["close_timestamp"] + shift) for c in candles_4h]
 
-    eth_up = align_4h(_trend_4h("LONG"))
+    eth_down = align_4h(_trend_4h("SHORT"))  # own trend against the breakout: not checked
     btc_down = align_4h(_trend_4h("SHORT"))
     btc_flat = align_4h([bar(i, 101, 99, 100) for i in range(260)])
 
@@ -773,7 +778,7 @@ def test_btc_4h_non_opposition_blocks_opposing_altcoin_but_allows_neutral_btc():
         client = SimpleNamespace(
             trading_klines=lambda sym, interval, limit, b=btc_candles: (
                 b if (sym == "BTCUSDT" and interval == "4h")
-                else {"4h": eth_up, "1h": hours, "5m": five}[interval]
+                else {"4h": eth_down, "1h": hours, "5m": five}[interval]
             )
         )
         with (
