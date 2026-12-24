@@ -400,7 +400,7 @@ def test_breakout_1h_btc_entry_only_needs_a_non_opposing_4h_trend(trend):
         assert Trade.objects.filter(user=user).count() == expected
     trade = Trade.objects.get(user=user)
     assert trade.setup_tags == [SPEC_1H.tag]
-    assert trade.take_profit_1 == pytest.approx(trade.entry_price + (trade.entry_price - trade.stop_loss) * Decimal("0.65") / Decimal("1.2"), rel=Decimal("1e-6"))
+    assert trade.take_profit_1 == pytest.approx(trade.entry_price + (trade.entry_price - trade.stop_loss) * Decimal("0.65") / Decimal("1.6"), rel=Decimal("1e-6"))
 
 
 def test_quiet_market_breakouts_are_skipped():
@@ -623,7 +623,7 @@ def test_a_paper_stop_and_trigger_leave_quantity_untouched(side, sign):
     config = TradingBotConfig.objects.create(user=user, symbol="BTCUSDT", strategy_mode="breakout_1h")
     plan = strategy_plan(SPEC_1H, side, 100, 100-sign*2.5, 10000, .5, 10, 10)
     assert SPEC_1H.entry_channel == 24 and SPEC_1H.exit_channel == 72
-    assert plan.stop_loss == 100-sign*3 and plan.take_profit_1 == pytest.approx(100+sign*1.625)
+    assert plan.stop_loss == 100-sign*4 and plan.take_profit_1 == pytest.approx(100+sign*1.625)
     tight = strategy_plan(SPEC_1H, side, 100, 100-sign*.1, 10000, .5, 10, 10)
     assert tight.take_profit_1 == pytest.approx(100+sign*.35)
     t = PaperTradingService.open_trade(user, config, side, 100, plan, "test", [SPEC_1H.tag], 10)
@@ -649,7 +649,7 @@ def test_a_live_uses_actual_fill_and_moves_stop_once(settings):
         _with_live(client, lambda: _open_trend_trade(config, SPEC_1H, "LONG", state, 102.2))
         trade = Trade.objects.get(user=config.user)
         assert not trade.is_paper and len(client.algo) == 1 and client.algo[0][0] == "STOP_MARKET"
-        assert trade.stop_loss == Decimal("96.3") and trade.take_profit_1 == Decimal("105.55")
+        assert trade.stop_loss == Decimal("94.3") and trade.take_profit_1 == Decimal("105.55")
         config.live_mode_requested = False
         service = _with_live(client, lambda: [_manage_trend_trade(config,trade,106) for _ in range(2)])
         trade.refresh_from_db()
@@ -690,18 +690,18 @@ def test_busy_account_entry_retries_without_consuming_bar():
 
 def test_breakout_a_constant_risk_sizing_scales_and_caps_notional():
     # Base notional = 10 USDT margin x 10 leverage = 100 USDT -> 3.40 USDT stop risk, 150 USDT notional cap.
-    # Wide stop: ref_stop 91.6667 -> 1.2x stop at 90.0 (10% distance) -> notional scales down to 34 USDT.
-    wide = strategy_plan(SPEC_1H, "LONG", 100.0, 100.0 - 10.0 / 1.2, 1_000, 1.0, 10, 10.0)
+    # Wide stop: ref_stop 93.75 -> 1.6x stop at 90.0 (10% distance) -> notional scales down to 34 USDT.
+    wide = strategy_plan(SPEC_1H, "LONG", 100.0, 100.0 - 10.0 / 1.6, 1_000, 1.0, 10, 10.0)
     assert wide.stop_loss == pytest.approx(90.0)
     assert wide.quantity == pytest.approx(0.34)
     assert wide.risk_amount == pytest.approx(3.40)
 
     # Median stop: 3.4% actual distance -> exact 100 USDT notional.
-    median = strategy_plan(SPEC_1H, "LONG", 100.0, 100.0 - 3.4 / 1.2, 1_000, 1.0, 10, 10.0)
+    median = strategy_plan(SPEC_1H, "LONG", 100.0, 100.0 - 3.4 / 1.6, 1_000, 1.0, 10, 10.0)
     assert median.quantity == pytest.approx(1.0)
     assert median.risk_amount == pytest.approx(3.40)
 
-    # Tight stop: 1.2% raw distance is floored to 2.2% min_stop_pct -> still capped at 1.5x base notional = 150 USDT.
+    # Tight stop: 1.6% raw distance is floored to 2.2% min_stop_pct -> still capped at 1.5x base notional = 150 USDT.
     tight = strategy_plan(SPEC_1H, "SHORT", 100.0, 100.0 + 1.0, 1_000, 1.0, 10, 10.0)
     assert tight.stop_loss == pytest.approx(102.2)
     assert tight.quantity == pytest.approx(1.50)
@@ -838,18 +838,18 @@ def test_breakout_a_arm_cap_limits_wide_trigger_distance_to_3_5_percent():
 
     # Wide stop (D = 8%): uncapped 0.65 * 8% = 5.2% -> capped at 3.5%.
     stop_l, trig_l = protection_levels(SPEC_1H, "LONG", 100.0, 92.0)
-    assert stop_l == pytest.approx(90.4)
+    assert stop_l == pytest.approx(87.2)
     assert trig_l == pytest.approx(103.5)
 
     stop_s, trig_s = protection_levels(SPEC_1H, "SHORT", 100.0, 108.0)
-    assert stop_s == pytest.approx(109.6)
+    assert stop_s == pytest.approx(112.8)
     assert trig_s == pytest.approx(96.5)
 
     # Normal stop (D = 3%): 0.65 * 3% = 1.95% < 3.5% -> unchanged.
     _, trig_norm = protection_levels(SPEC_1H, "LONG", 100.0, 97.0)
     assert trig_norm == pytest.approx(101.95)
 
-    # Very tight stop (D = 0.2%): 1.2 * 0.2% = 0.24% -> 2.2% stop floor applies; 0.65 * 0.2% -> 0.35% arm floor applies.
+    # Very tight stop (D = 0.2%): 1.6 * 0.2% = 0.32% -> 2.2% stop floor applies; 0.65 * 0.2% -> 0.35% arm floor applies.
     stop_tight, trig_tight = protection_levels(SPEC_1H, "LONG", 100.0, 99.8)
     assert stop_tight == pytest.approx(97.8)
     assert trig_tight == pytest.approx(100.35)

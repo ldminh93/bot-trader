@@ -55,8 +55,8 @@ def test_manual_open_creates_paper_trade_with_trend_atr_plan():
     assert trade.status == Trade.Status.OPEN
     assert trade.open_reason == "Manual entry"
     assert trade.setup_tags == [SPECS[BREAKOUT_1H_MODE].tag]
-    # ATR = 2.0 -> reference stop = 100 - 2.5*2 = 95 -> 1.2x stop = 94.0
-    assert trade.stop_loss == Decimal("94")
+    # ATR = 2.0 -> reference stop = 100 - 2.5*2 = 95 -> 1.6x stop = 92.0
+    assert trade.stop_loss == Decimal("92")
     assert trade.initial_stop_loss == trade.stop_loss
 
 

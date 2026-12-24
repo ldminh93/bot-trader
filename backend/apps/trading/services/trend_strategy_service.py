@@ -8,7 +8,7 @@ breakout_1h (1h signals, 5m confirmation)
   24 candles, both final 5m closes clear that high and BTC's 4h trend is not opposing (close < EMA50 < EMA200);
   SHORT mirrored. The coin's own 4h trend is not checked, except for BTC, where it is the BTC trend. Skipped when ATR20 is below 0.85 x its
   200-candle mean (quiet market), on Saturday/Sunday UTC and between 00:00 and 07:59 UTC.
-  A uses 1.2 times the distance from fill to the original 2.5 ATR stop (minimum 2.2% of entry), sized
+  A uses 1.6 times the distance from fill to the original 2.5 ATR stop (minimum 2.2% of entry), sized
   to constant dollar risk (3.4% of base notional, capped at 1.5x base notional).
   At 0.65 of that original distance (minimum 0.35%, capped at 3.5%), protect 0.30% plus accrued adverse
   funding (up to +0.20%) once without taking a partial. At most 4 unprotected positions may be open on
@@ -82,7 +82,7 @@ SPECS = {
         BREAKOUT_1H_MODE, "strategy:breakout_1h_A", "Breakout A (24h, 2x5m, lock 0.30%)",
         "1h", HOUR_MS, 24, 72, 2.5, False, None, 0.0, 15 * 60_000, min_atr_ratio=0.85,
         skip_weekend=True, skip_utc_hours=tuple(range(0, 8)), buffer_atr=0.15, confirm_5m=2,
-        stop_multiplier=1.2, min_stop_pct=2.2, arm_r=0.65, max_arm_pct=3.5, lock_pct=0.30,
+        stop_multiplier=1.6, min_stop_pct=2.2, arm_r=0.65, max_arm_pct=3.5, lock_pct=0.30,
         btc_non_opposition=True, funding_lock_cap_pct=0.20,
         risk_of_notional=0.034, max_notional_multiple=1.5, max_same_side_unprotected=4,
     ),
