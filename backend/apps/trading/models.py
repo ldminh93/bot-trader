@@ -47,7 +47,7 @@ class TradingBotConfig(models.Model):
         CROSS = "cross", "Cross"
 
     class StrategyMode(models.TextChoices):
-        BREAKOUT_1H = "breakout_1h", "Breakout A (48h, 2x5m, lock 0.30%)"
+        BREAKOUT_1H = "breakout_1h", "Breakout A (24h, 2x5m, lock 0.30%)"
         DONCHIAN_4H = "donchian_4h", "Donchian 4h trend following"
 
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="bot_configs")

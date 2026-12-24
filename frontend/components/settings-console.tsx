@@ -623,13 +623,13 @@ export function SettingsConsole() {
               </Field>
               <Field label="Strategy">
                 <select className={inputClass} value={config.strategy_mode ?? "breakout_1h"} onChange={(event) => setConfig({ ...config, strategy_mode: event.target.value as BotConfig["strategy_mode"] })}>
-                  <option value="breakout_1h">Breakout A | 48h | 2 x 5m | Lock 0.30%</option>
+                  <option value="breakout_1h">Breakout A | 24h | 2 x 5m | Lock 0.30%</option>
                   <option value="donchian_4h">Donchian 4h trend</option>
                 </select>
               </Field>
               {config.strategy_mode === "breakout_1h" && (
                 <p className="sm:col-span-2 text-xs leading-5 text-[var(--muted)]">
-                  A uses 1h signals and two 5m closes beyond the 48h channel, and skips entries against BTC&apos;s 4h trend.
+                  A uses 1h signals and two 5m closes beyond the 24h channel, and skips entries against BTC&apos;s 4h trend.
                   Positions size to constant stop risk (3.4% of base notional, capped at 1.5x) with a 20% wider stop,
                   move the stop once to protect 0.30% plus accrued adverse funding, and hold until the stop or a 72h channel exit.
                 </p>

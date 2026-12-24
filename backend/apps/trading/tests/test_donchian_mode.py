@@ -622,7 +622,7 @@ def test_a_paper_stop_and_trigger_leave_quantity_untouched(side, sign):
     user = get_user_model().objects.create_user("paper-a")
     config = TradingBotConfig.objects.create(user=user, symbol="BTCUSDT", strategy_mode="breakout_1h")
     plan = strategy_plan(SPEC_1H, side, 100, 100-sign*2.5, 10000, .5, 10, 10)
-    assert SPEC_1H.entry_channel == 48 and SPEC_1H.exit_channel == 72
+    assert SPEC_1H.entry_channel == 24 and SPEC_1H.exit_channel == 72
     assert plan.stop_loss == 100-sign*3 and plan.take_profit_1 == pytest.approx(100+sign*1.625)
     tight = strategy_plan(SPEC_1H, side, 100, 100-sign*.1, 10000, .5, 10, 10)
     assert tight.take_profit_1 == pytest.approx(100+sign*.35)

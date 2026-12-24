@@ -355,11 +355,11 @@ export function DashboardConsole() {
               </div>
               <div className="grid grid-cols-2 border-t border-[var(--line)] sm:grid-cols-6">
                 <Metric
-                  label={`Entry high (${snapshot?.entry_channel ?? 48})`}
+                  label={`Entry high (${snapshot?.entry_channel ?? 24})`}
                   value={snapshot?.entry_high != null ? formatPrice(snapshot.entry_high) : "-"}
                 />
                 <Metric
-                  label={`Entry low (${snapshot?.entry_channel ?? 48})`}
+                  label={`Entry low (${snapshot?.entry_channel ?? 24})`}
                   value={snapshot?.entry_low != null ? formatPrice(snapshot.entry_low) : "-"}
                 />
                 <Metric
@@ -580,7 +580,7 @@ export function DashboardConsole() {
                           setBacktestError("");
                         }}
                       >
-                        <option value="breakout_1h">Breakout A | 48h | 2 x 5m | Lock 0.30%</option>
+                        <option value="breakout_1h">Breakout A | 24h | 2 x 5m | Lock 0.30%</option>
                         <option value="donchian_4h">Donchian 4h trend · 55/27 · 2 ATR stop</option>
                       </select>
                       <select
