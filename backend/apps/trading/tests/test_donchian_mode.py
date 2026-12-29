@@ -1,3 +1,4 @@
+from dataclasses import replace
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -856,10 +857,45 @@ def test_breakout_a_arm_cap_limits_wide_trigger_distance_to_3_5_percent():
 
 
 @pytest.mark.django_db
-def test_breakout_a_caps_unprotected_same_side_positions_at_four():
+def test_breakout_a_has_no_same_side_cap_only_max_open_positions():
     from apps.trading.services.trend_strategy_service import ChannelState
     from apps.trading.tasks import _open_trend_trade
 
+    user = get_user_model().objects.create_user("no-same-side-cap")
+    config = TradingBotConfig.objects.create(
+        user=user, symbol="AVAXUSDT", strategy_mode="breakout_1h", max_open_positions=5,
+    )
+    for sym in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT"):
+        Trade.objects.create(
+            user=user, symbol=sym, side="LONG", entry_price=Decimal("100"),
+            quantity=Decimal("1"), remaining_quantity=Decimal("1"),
+            stop_loss=Decimal("97"), initial_stop_loss=Decimal("97"),
+            take_profit_1=Decimal("102"), take_profit_2=Decimal("1000"), take_profit_3=Decimal("1000"),
+            is_paper=True, setup_tags=[SPEC_1H.tag],
+        )
+    state = ChannelState(
+        close=102.0, close_timestamp=1_700_000_000_000, atr=1.0,
+        entry_high=101.0, entry_low=95.0, exit_high=101.0, exit_low=95.0, stop_atr=2.5,
+    )
+    with patch("apps.trading.tasks.executable_entry_price", side_effect=lambda s, sd, p: p), patch(
+        "apps.trading.tasks.broadcast_user_update"
+    ):
+        # A 5th unprotected LONG opens.
+        _open_trend_trade(config, SPEC_1H, "LONG", state, 102.0)
+        assert Trade.objects.filter(user=user, symbol="AVAXUSDT", side="LONG").count() == 1
+
+        # The account's max open positions (5) still blocks a 6th.
+        config.symbol = "LINKUSDT"
+        _open_trend_trade(config, SPEC_1H, "LONG", state, 102.0)
+        assert Trade.objects.filter(user=user, symbol="LINKUSDT").count() == 0
+
+
+@pytest.mark.django_db
+def test_same_side_cap_blocks_the_fifth_unprotected_position_when_enabled():
+    from apps.trading.services.trend_strategy_service import ChannelState
+    from apps.trading.tasks import _open_trend_trade
+
+    capped = replace(SPEC_1H, max_same_side_unprotected=4)
     user = get_user_model().objects.create_user("same-side-cap")
     config = TradingBotConfig.objects.create(
         user=user, symbol="AVAXUSDT", strategy_mode="breakout_1h", max_open_positions=5,
@@ -880,15 +916,15 @@ def test_breakout_a_caps_unprotected_same_side_positions_at_four():
         "apps.trading.tasks.broadcast_user_update"
     ):
         # 5th unprotected LONG is blocked.
-        _open_trend_trade(config, SPEC_1H, "LONG", state, 102.0)
+        _open_trend_trade(config, capped, "LONG", state, 102.0)
         assert Trade.objects.filter(user=user, symbol="AVAXUSDT").count() == 0
 
         # Opposite side (SHORT) is still allowed into slot 5.
-        _open_trend_trade(config, SPEC_1H, "SHORT", state, 94.0)
+        _open_trend_trade(config, capped, "SHORT", state, 94.0)
         assert Trade.objects.filter(user=user, symbol="AVAXUSDT", side="SHORT").count() == 1
         Trade.objects.filter(user=user, symbol="AVAXUSDT").delete()
 
         # Once one existing LONG locks profit, a 5th LONG is allowed.
         Trade.objects.filter(user=user, symbol="BTCUSDT").update(profit_lock_moved=True)
-        _open_trend_trade(config, SPEC_1H, "LONG", state, 102.0)
+        _open_trend_trade(config, capped, "LONG", state, 102.0)
         assert Trade.objects.filter(user=user, symbol="AVAXUSDT", side="LONG").count() == 1

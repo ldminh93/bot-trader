@@ -11,8 +11,8 @@ breakout_1h (1h signals, 5m confirmation)
   A uses 1.6 times the distance from fill to the original 2.5 ATR stop (minimum 2.2% of entry), sized
   to constant dollar risk (3.4% of base notional, capped at 1.5x base notional).
   At 0.65 of that original distance (minimum 0.35%, capped at 3.5%), protect 0.30% plus accrued adverse
-  funding (up to +0.20%) once without taking a partial. At most 4 unprotected positions may be open on
-  the same side at once. Exit on the opposite 72-hour channel.
+  funding (up to +0.20%) once without taking a partial. There is no same-side limit; only the
+  account's max open positions setting applies. Exit on the opposite 72-hour channel.
 
 donchian_4h (4h signals, win rate ~25-33%)
   55-candle breakout, 27-candle exit channel, fixed 2 x ATR20 stop, no take
@@ -84,7 +84,7 @@ SPECS = {
         skip_weekend=True, skip_utc_hours=tuple(range(0, 8)), buffer_atr=0.15, confirm_5m=2,
         stop_multiplier=1.6, min_stop_pct=2.2, arm_r=0.65, max_arm_pct=3.5, lock_pct=0.30,
         btc_non_opposition=True, funding_lock_cap_pct=0.20,
-        risk_of_notional=0.034, max_notional_multiple=1.5, max_same_side_unprotected=4,
+        risk_of_notional=0.034, max_notional_multiple=1.5, max_same_side_unprotected=0,  # 0 = no same-side limit
     ),
     DONCHIAN_MODE: TrendSpec(
         DONCHIAN_MODE, "strategy:donchian_4h", "Donchian 4h",
