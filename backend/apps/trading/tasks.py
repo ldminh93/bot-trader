@@ -40,6 +40,7 @@ from .services.trend_strategy_service import (
     target_hit as trend_target_hit,
     trade_adverse_funding_per_unit,
     trend_biases,
+    low_volume,
     volume_note,
 )
 from .services.websocket_service import broadcast_user_update
@@ -368,6 +369,13 @@ def process_trend_config(config: TradingBotConfig, now_ms: int | None = None) ->
                 return  # leave this hour eligible for a retry
             if not confirmed:
                 side = None
+        if side and low_volume(state, spec):
+            create_log(
+                config, BotLog.Level.INFO,
+                f"{spec.label} {side} skipped at {state.close:.6f}: {volume_note(state, config.symbol, spec.interval)}, "
+                f"minimum {spec.min_volume_ratio:g}x.",
+            )
+            side = None
         if side:
             # Serialize the count and admission across symbols. A busy slot
             # must not consume this candle. Retry it on the next cycle.

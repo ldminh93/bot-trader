@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 from django.contrib.auth import get_user_model
 
-from apps.trading.models import Trade, TradingBotConfig
+from apps.trading.models import BotLog, Trade, TradingBotConfig
 from apps.trading.services.trend_strategy_service import (
     DONCHIAN_INTERVAL_MS,
     DONCHIAN_TAG,
@@ -263,8 +263,8 @@ import dataclasses  # noqa: E402
 
 LIVE_SPEC_1H = SPECS["breakout_1h"]
 # Synthetic candles start at the epoch (a Thursday 00:00 UTC); the time-of-week
-# filter has its own test, so the other tests use the spec without it.
-SPEC_1H = dataclasses.replace(LIVE_SPEC_1H, skip_weekend=False, skip_utc_hours=())
+# and volume filters have their own tests, so the other tests use the spec without them.
+SPEC_1H = dataclasses.replace(LIVE_SPEC_1H, skip_weekend=False, skip_utc_hours=(), min_volume_ratio=None)
 
 
 def _trend_4h(direction, count=260):
@@ -950,7 +950,7 @@ def test_state_records_signal_volume_and_its_168_candle_mean():
 
 
 @pytest.mark.django_db
-def test_low_volume_entry_still_opens_and_stores_the_volume_in_its_reason():
+def test_entry_stores_the_volume_in_its_reason():
     from apps.trading.services.trend_strategy_service import ChannelState
     from apps.trading.tasks import _open_trend_trade
 
@@ -966,3 +966,43 @@ def test_low_volume_entry_still_opens_and_stores_the_volume_in_its_reason():
         _open_trend_trade(config, SPEC_1H, "LONG", state, 102.0)
     trade = Trade.objects.get(user=user)
     assert "volume 500.00 BCH vs 168x1h average 1,000.00 BCH (0.50x)" in trade.open_reason
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("volume", "expected"), [(14.9, 0), (15.2, 1), (0.0, 0)])
+def test_breakout_needs_1_5x_average_volume_and_logs_the_skip(volume, expected):
+    assert LIVE_SPEC_1H.min_volume_ratio == 1.5
+    spec = dataclasses.replace(SPEC_1H, min_volume_ratio=1.5)
+    user = get_user_model().objects.create_user("volume-filter")
+    config = TradingBotConfig.objects.create(user=user, symbol="BCHUSDT", is_running=True, strategy_mode="breakout_1h")
+    hours = [dict(c, timestamp=i * H1, close_timestamp=(i + 1) * H1 - 1, volume=10.0)
+             for i, c in enumerate(flat_then(102, count=300))]
+    hours[-1]["volume"] = volume
+    end = hours[-1]["close_timestamp"]
+    five = [bar(k, 102, 101, 102, span=300_000) for k in (3598, 3599)]
+    flat_4h = [bar(i, 101, 99, 100) for i in range(75)]
+    client = SimpleNamespace(trading_klines=lambda s, interval, limit: {"4h": flat_4h, "1h": hours, "5m": five}[interval])
+    with (
+        patch.dict("apps.trading.tasks.TREND_SPECS", {"breakout_1h": spec}),
+        patch("apps.trading.tasks.BinanceService", return_value=client),
+        patch("apps.trading.tasks._trend_mark", return_value=102.1),
+        patch("apps.trading.tasks.executable_entry_price", side_effect=lambda s, side, p: p),
+        patch("apps.trading.tasks.redis_client", _redis()[0]),
+        patch("apps.trading.tasks.broadcast_user_update"),
+    ):
+        process_trend_config(config, now_ms=end + 60_000)
+    assert Trade.objects.filter(user=user).count() == expected
+    skips = BotLog.objects.filter(user=user, message__contains="minimum 1.5x")
+    assert skips.count() == 1 - expected
+
+
+def test_replay_applies_the_volume_filter():
+    bars = [dict(c, timestamp=i * H1, close_timestamp=(i + 1) * H1 - 1, volume=10.0)
+            for i, c in enumerate(flat_then(102, count=300))]
+    bars.append(dict(bar(300, 103, 101, 102, span=H1), volume=10.0))
+    five = [bar(k, 102, 101, 102, span=300_000) for k in range(301 * 12)]
+    spec = dataclasses.replace(SPEC_1H, min_volume_ratio=1.5, exit_channel=72)
+    for volume, count in ((14.9, 0), (15.2, 1)):
+        bars[299]["volume"] = volume
+        trades = simulate_trend(spec, bars, five, [], start_ms=0, balance=10_000, risk_percent=1, leverage=10, cost_bps=2)
+        assert len(trades) == count

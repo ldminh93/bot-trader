@@ -30,7 +30,7 @@ from decimal import Decimal
 HOUR_MS = 3_600_000
 ATR_PERIOD = 20
 ATR_MEAN_PERIOD = 200
-VOLUME_MEAN_PERIOD = 168  # candles, signal candle included; recorded on entries, never blocks one
+VOLUME_MEAN_PERIOD = 168  # candles, signal candle included
 TAKER_FEE = 0.0005
 MAX_BACKTEST_DAYS = 1095
 TREND_KLINE_LIMIT = 400
@@ -54,6 +54,8 @@ class TrendSpec:
     entry_max_delay_ms: int
     # Skip breakouts when ATR20 is below this multiple of its own 200-candle mean.
     min_atr_ratio: float | None = None
+    # Skip breakouts whose signal-candle volume is below this multiple of its recent mean.
+    min_volume_ratio: float | None = None
     # Skip entries whose fill (the candle after the signal) starts on a Saturday or
     # Sunday UTC, or in one of these UTC hours: thin-liquidity false breakouts.
     skip_weekend: bool = False
@@ -81,7 +83,7 @@ BREAKOUT_1H_MODE = "breakout_1h"
 SPECS = {
     BREAKOUT_1H_MODE: TrendSpec(
         BREAKOUT_1H_MODE, "strategy:breakout_1h_A", "Breakout A (24h, 2x5m, lock 0.30%)",
-        "1h", HOUR_MS, 24, 72, 2.5, False, None, 0.0, 15 * 60_000, min_atr_ratio=0.85,
+        "1h", HOUR_MS, 24, 72, 2.5, False, None, 0.0, 15 * 60_000, min_atr_ratio=0.85, min_volume_ratio=1.5,
         skip_weekend=True, skip_utc_hours=tuple(range(0, 8)), buffer_atr=0.15, confirm_5m=2,
         stop_multiplier=1.6, min_stop_pct=2.2, arm_r=0.65, max_arm_pct=3.5, lock_pct=0.30,
         btc_non_opposition=True, funding_lock_cap_pct=0.20,
@@ -97,7 +99,7 @@ PREVIOUS_BREAKOUT = replace(
     SPECS[BREAKOUT_1H_MODE], tag="strategy:breakout_1h_v2", label="Breakout 1h (25% at 1R)",
     entry_channel=96, trend_filter=True, partial_r=1.0, partial_fraction=0.25, stop_multiplier=1, min_stop_pct=0.0,
     arm_r=0, max_arm_pct=0.0, lock_pct=0,
-    btc_non_opposition=False, funding_lock_cap_pct=0, risk_of_notional=0, max_same_side_unprotected=0,
+    btc_non_opposition=False, funding_lock_cap_pct=0, risk_of_notional=0, max_same_side_unprotected=0, min_volume_ratio=None,
 )
 LEGACY_BREAKOUT = replace(
     PREVIOUS_BREAKOUT, tag="strategy:breakout_1h", label="Breakout 1h (legacy, 30% at 1R)",
@@ -160,7 +162,7 @@ def closed_candles(candles: list[dict]) -> list[dict]:
 
 
 def volume_note(state: ChannelState, symbol: str, interval: str) -> str:
-    """Signal-candle volume against its recent mean, for the entry reason (record only)."""
+    """Signal-candle volume against its recent mean, for entry reasons and skip logs."""
     if not state.volume_mean:
         return "volume average unavailable"
     coin = symbol.removesuffix("USDT")
@@ -168,6 +170,13 @@ def volume_note(state: ChannelState, symbol: str, interval: str) -> str:
         f"volume {state.volume:,.2f} {coin} vs {VOLUME_MEAN_PERIOD}x{interval} average "
         f"{state.volume_mean:,.2f} {coin} ({state.volume / state.volume_mean:.2f}x)"
     )
+
+
+def low_volume(state: ChannelState, spec: TrendSpec) -> bool:
+    """True when the volume filter rejects this signal; an unknown average is rejected too."""
+    if not spec.min_volume_ratio:
+        return False
+    return not state.volume_mean or state.volume < spec.min_volume_ratio * state.volume_mean
 
 
 def channel_states(candles: list[dict], spec: TrendSpec = SPECS[DONCHIAN_MODE]) -> list[ChannelState | None]:
@@ -534,7 +543,7 @@ def simulate_trend(spec: TrendSpec, bars: list[dict], execution_bars: list[dict]
                 biases[i] if biases else None,
                 btc_bias=btc_biases[i] if btc_biases else None,
             )
-            if pos is None and side and confirms_breakout(state, side, spec, closes):
+            if pos is None and side and not low_volume(state, spec) and confirms_breakout(state, side, spec, closes):
                 open_(side, execution_bars[j], state.initial_stop(side))
         block_end = int(bars[i + 1]["close_timestamp"])
         while j < len(execution_bars) and int(execution_bars[j]["timestamp"]) <= block_end and pos is not None:
@@ -640,6 +649,7 @@ def run_trend_backtest(config, mode: str, *, days: int = 365, end_time: int | No
         "funding_lock_cap_pct": spec.funding_lock_cap_pct,
         "risk_of_notional": spec.risk_of_notional, "max_notional_multiple": spec.max_notional_multiple,
         "partial_r": spec.partial_r, "partial_fraction": spec.partial_fraction, "min_atr_ratio": spec.min_atr_ratio,
+        "min_volume_ratio": spec.min_volume_ratio,
         "skip_weekend": spec.skip_weekend, "skip_utc_hours": list(spec.skip_utc_hours),
         "execution_cost_bps_per_side": execution_cost_bps, "taker_fee_bps_per_side": TAKER_FEE * 10_000,
         "stop_first_on_ambiguous_candle": True,
