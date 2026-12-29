@@ -969,10 +969,10 @@ def test_entry_stores_the_volume_in_its_reason():
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize(("volume", "expected"), [(14.9, 0), (15.2, 1), (0.0, 0)])
-def test_breakout_needs_1_5x_average_volume_and_logs_the_skip(volume, expected):
-    assert LIVE_SPEC_1H.min_volume_ratio == 1.5
-    spec = dataclasses.replace(SPEC_1H, min_volume_ratio=1.5)
+@pytest.mark.parametrize(("volume", "expected"), [(20.0, 0), (20.3, 1), (0.0, 0)])
+def test_breakout_needs_2x_average_volume_and_logs_the_skip(volume, expected):
+    assert LIVE_SPEC_1H.min_volume_ratio == 2.0
+    spec = dataclasses.replace(SPEC_1H, min_volume_ratio=2.0)
     user = get_user_model().objects.create_user("volume-filter")
     config = TradingBotConfig.objects.create(user=user, symbol="BCHUSDT", is_running=True, strategy_mode="breakout_1h")
     hours = [dict(c, timestamp=i * H1, close_timestamp=(i + 1) * H1 - 1, volume=10.0)
@@ -992,7 +992,7 @@ def test_breakout_needs_1_5x_average_volume_and_logs_the_skip(volume, expected):
     ):
         process_trend_config(config, now_ms=end + 60_000)
     assert Trade.objects.filter(user=user).count() == expected
-    skips = BotLog.objects.filter(user=user, message__contains="minimum 1.5x")
+    skips = BotLog.objects.filter(user=user, message__contains="minimum 2x")
     assert skips.count() == 1 - expected
 
 
@@ -1001,8 +1001,8 @@ def test_replay_applies_the_volume_filter():
             for i, c in enumerate(flat_then(102, count=300))]
     bars.append(dict(bar(300, 103, 101, 102, span=H1), volume=10.0))
     five = [bar(k, 102, 101, 102, span=300_000) for k in range(301 * 12)]
-    spec = dataclasses.replace(SPEC_1H, min_volume_ratio=1.5, exit_channel=72)
-    for volume, count in ((14.9, 0), (15.2, 1)):
+    spec = dataclasses.replace(SPEC_1H, min_volume_ratio=2.0, exit_channel=72)
+    for volume, count in ((20.0, 0), (20.3, 1)):
         bars[299]["volume"] = volume
         trades = simulate_trend(spec, bars, five, [], start_ms=0, balance=10_000, risk_percent=1, leverage=10, cost_bps=2)
         assert len(trades) == count

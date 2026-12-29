@@ -83,7 +83,7 @@ BREAKOUT_1H_MODE = "breakout_1h"
 SPECS = {
     BREAKOUT_1H_MODE: TrendSpec(
         BREAKOUT_1H_MODE, "strategy:breakout_1h_A", "Breakout A (24h, 2x5m, lock 0.30%)",
-        "1h", HOUR_MS, 24, 72, 2.5, False, None, 0.0, 15 * 60_000, min_atr_ratio=0.85, min_volume_ratio=1.5,
+        "1h", HOUR_MS, 24, 72, 2.5, False, None, 0.0, 15 * 60_000, min_atr_ratio=0.85, min_volume_ratio=2.0,
         skip_weekend=True, skip_utc_hours=tuple(range(0, 8)), buffer_atr=0.15, confirm_5m=2,
         stop_multiplier=1.6, min_stop_pct=2.2, arm_r=0.65, max_arm_pct=3.5, lock_pct=0.30,
         btc_non_opposition=True, funding_lock_cap_pct=0.20,
