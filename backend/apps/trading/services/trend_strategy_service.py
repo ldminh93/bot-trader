@@ -30,6 +30,7 @@ from decimal import Decimal
 HOUR_MS = 3_600_000
 ATR_PERIOD = 20
 ATR_MEAN_PERIOD = 200
+VOLUME_MEAN_PERIOD = 168  # candles, signal candle included; recorded on entries, never blocks one
 TAKER_FEE = 0.0005
 MAX_BACKTEST_DAYS = 1095
 TREND_KLINE_LIMIT = 400
@@ -129,6 +130,8 @@ class ChannelState:
     exit_low: float
     stop_atr: float
     atr_ratio: float = 1.0
+    volume: float | None = None
+    volume_mean: float | None = None
 
     @property
     def long_breakout(self) -> bool:
@@ -156,6 +159,17 @@ def closed_candles(candles: list[dict]) -> list[dict]:
     return candles
 
 
+def volume_note(state: ChannelState, symbol: str, interval: str) -> str:
+    """Signal-candle volume against its recent mean, for the entry reason (record only)."""
+    if not state.volume_mean:
+        return "volume average unavailable"
+    coin = symbol.removesuffix("USDT")
+    return (
+        f"volume {state.volume:,.2f} {coin} vs {VOLUME_MEAN_PERIOD}x{interval} average "
+        f"{state.volume_mean:,.2f} {coin} ({state.volume / state.volume_mean:.2f}x)"
+    )
+
+
 def channel_states(candles: list[dict], spec: TrendSpec = SPECS[DONCHIAN_MODE]) -> list[ChannelState | None]:
     """State at every candle (all must be closed); None until enough history.
 
@@ -166,6 +180,7 @@ def channel_states(candles: list[dict], spec: TrendSpec = SPECS[DONCHIAN_MODE]) 
     atr, previous_close = None, None
     highs = [float(c["high"]) for c in candles]
     lows = [float(c["low"]) for c in candles]
+    volumes = [float(c.get("volume") or 0) for c in candles]
     n, m = spec.entry_channel, spec.exit_channel
     atr_total, atr_values = 0.0, []
     for i, candle in enumerate(candles):
@@ -183,11 +198,15 @@ def channel_states(candles: list[dict], spec: TrendSpec = SPECS[DONCHIAN_MODE]) 
         if i < max(n, m):
             states.append(None)
             continue
+        volume_mean = (
+            sum(volumes[i + 1 - VOLUME_MEAN_PERIOD:i + 1]) / VOLUME_MEAN_PERIOD if i + 1 >= VOLUME_MEAN_PERIOD else None
+        )
         states.append(ChannelState(
             close=close, close_timestamp=int(candle["close_timestamp"]), atr=atr,
             entry_high=max(highs[i - n:i]), entry_low=min(lows[i - n:i]),
             exit_high=max(highs[i - m:i]), exit_low=min(lows[i - m:i]),
             stop_atr=spec.stop_atr, atr_ratio=atr / atr_mean if atr_mean else 1.0,
+            volume=volumes[i], volume_mean=volume_mean,
         ))
     return states
 

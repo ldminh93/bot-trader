@@ -40,6 +40,7 @@ from .services.trend_strategy_service import (
     target_hit as trend_target_hit,
     trade_adverse_funding_per_unit,
     trend_biases,
+    volume_note,
 )
 from .services.websocket_service import broadcast_user_update
 
@@ -275,7 +276,8 @@ def _open_trend_trade(config: TradingBotConfig, spec, side: str, state, mark: fl
     channel = state.entry_high if side == "LONG" else state.entry_low
     reason = (
         f"{spec.label} {side}: {spec.interval} close {state.close:.6f} broke the {spec.entry_channel}-candle "
-        f"{'high' if side == 'LONG' else 'low'} {channel:.6f}; reference {spec.stop_atr:g} ATR ({state.atr:.6f})"
+        f"{'high' if side == 'LONG' else 'low'} {channel:.6f}; reference {spec.stop_atr:g} ATR ({state.atr:.6f}); "
+        f"{volume_note(state, config.symbol, spec.interval)}"
     )
     if service is not None:
         try:

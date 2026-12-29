@@ -560,7 +560,7 @@ def test_live_entry_places_market_order_and_exchange_stop(settings):
 def test_live_breakout_1h_places_partial_take_profit(settings):
     config = _live_config("live-1h", settings)
     config.strategy_mode = "breakout_1h"
-    trade_state = SimpleNamespace(initial_stop=lambda side: 97.0, entry_high=101.0, entry_low=90.0, close=102.0, atr=2.0)
+    trade_state = SimpleNamespace(initial_stop=lambda side: 97.0, entry_high=101.0, entry_low=90.0, close=102.0, atr=2.0, volume=20.0, volume_mean=10.0)
     client = FakeLiveClient()
     from apps.trading.tasks import _open_trend_trade
 
@@ -644,7 +644,7 @@ def test_a_live_uses_actual_fill_and_moves_stop_once(settings):
     config.strategy_mode = "breakout_1h"
     config.save()
     settings.TRADING_FIXED_SYMBOLS = ("BTCUSDT",)
-    state = SimpleNamespace(initial_stop=lambda side: 97.3, entry_high=101, entry_low=90, close=102, atr=2)
+    state = SimpleNamespace(initial_stop=lambda side: 97.3, entry_high=101, entry_low=90, close=102, atr=2, volume=20.0, volume_mean=10.0)
     client = FakeLiveClient()
     with patch("apps.trading.tasks.executable_entry_price", return_value=102.2), patch("apps.trading.tasks.broadcast_user_update"):
         _with_live(client, lambda: _open_trend_trade(config, SPEC_1H, "LONG", state, 102.2))
@@ -928,3 +928,41 @@ def test_same_side_cap_blocks_the_fifth_unprotected_position_when_enabled():
         Trade.objects.filter(user=user, symbol="BTCUSDT").update(profit_lock_moved=True)
         _open_trend_trade(config, capped, "LONG", state, 102.0)
         assert Trade.objects.filter(user=user, symbol="AVAXUSDT", side="LONG").count() == 1
+
+
+def _volume_candles(count, last_volume):
+    return [
+        {"high": 101.0, "low": 99.0, "close": 100.0, "close_timestamp": i * 3_600_000 - 1,
+         "volume": last_volume if i == count else 10.0}
+        for i in range(1, count + 1)
+    ]
+
+
+def test_state_records_signal_volume_and_its_168_candle_mean():
+    from apps.trading.services.trend_strategy_service import channel_states, volume_note
+
+    state = channel_states(_volume_candles(300, 178.0), SPEC_1H)[-1]
+    assert state.volume == 178.0
+    assert state.volume_mean == pytest.approx((167 * 10 + 178) / 168)  # 11.0
+    assert volume_note(state, "BCHUSDT", "1h") == "volume 178.00 BCH vs 168x1h average 11.00 BCH (16.18x)"
+    short = channel_states(_volume_candles(100, 178.0), SPEC_1H)[-1]
+    assert volume_note(short, "BCHUSDT", "1h") == "volume average unavailable"
+
+
+@pytest.mark.django_db
+def test_low_volume_entry_still_opens_and_stores_the_volume_in_its_reason():
+    from apps.trading.services.trend_strategy_service import ChannelState
+    from apps.trading.tasks import _open_trend_trade
+
+    user = get_user_model().objects.create_user("volume-note")
+    config = TradingBotConfig.objects.create(user=user, symbol="BCHUSDT", strategy_mode="breakout_1h")
+    state = ChannelState(
+        close=102.0, close_timestamp=1_700_000_000_000, atr=1.0, entry_high=101.0, entry_low=95.0,
+        exit_high=101.0, exit_low=95.0, stop_atr=2.5, volume=500.0, volume_mean=1000.0,
+    )
+    with patch("apps.trading.tasks.executable_entry_price", side_effect=lambda s, sd, p: p), patch(
+        "apps.trading.tasks.broadcast_user_update"
+    ):
+        _open_trend_trade(config, SPEC_1H, "LONG", state, 102.0)
+    trade = Trade.objects.get(user=user)
+    assert "volume 500.00 BCH vs 168x1h average 1,000.00 BCH (0.50x)" in trade.open_reason
